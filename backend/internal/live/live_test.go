@@ -220,11 +220,11 @@ func TestQuoteAllowsDollarAmountBelowMinShares(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a $2 marketable buy must quote: %v", err)
 	}
-	// The signed maker side is floored to cents. At a 0.98 limit that gives
-	// 1.99/2.0408 = 0.9751, below the ask, so the signed limit moves one tick up
-	// and the shares are resized to keep the spend within budget.
-	if math.Abs(quote.Shares-2.0202) > 1e-9 || quote.LimitPrice != 0.99 {
-		t.Fatalf("shares must be sized from the dollars and the signed tick: %+v", quote)
+	// Exact-cent alignment keeps limitPrice at 0.98 (2.0000 shares for $1.96,
+	// signed ratio 1.96/2.00 = 0.98) instead of bumping limitPrice up by a tick
+	// to 0.99 and exposing the order to +100 bps of unnecessary slippage.
+	if math.Abs(quote.Shares-2.0) > 1e-9 || quote.LimitPrice != 0.98 {
+		t.Fatalf("shares must be cent-aligned without bumping limitPrice: %+v", quote)
 	}
 	if !quote.FullyFilled || quote.Fee <= 0 {
 		t.Fatalf("unexpected quote: %+v", quote)
@@ -528,7 +528,7 @@ func TestBuySizesBelowMinOrderSizeForMarketableBuy(t *testing.T) {
 		case r.URL.Path == "/order" && r.Method == http.MethodPost:
 			body, _ := io.ReadAll(r.Body)
 			submittedOrder = string(body)
-			_, _ = w.Write([]byte(`{"success":true,"orderID":"order-2","status":"matched","takingAmount":"2.0202","makingAmount":"1.979796"}`))
+			_, _ = w.Write([]byte(`{"success":true,"orderID":"order-2","status":"matched","takingAmount":"2","makingAmount":"1.96"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -543,17 +543,17 @@ func TestBuySizesBelowMinOrderSizeForMarketableBuy(t *testing.T) {
 		APISecret:     base64.URLEncoding.EncodeToString([]byte("test-secret")),
 		APIPassphrase: "test-passphrase",
 	})
-	fill, err := executor.Buy(context.Background(), "token-1", "condition-1", 2, 0.99, nil)
+	// Even with maxPrice=0.98 equal to the best ask, the $2 order must succeed
+	// without bumping the signed limit to 0.99.
+	fill, err := executor.Buy(context.Background(), "token-1", "condition-1", 2, 0.98, nil)
 	if err != nil {
-		t.Fatalf("a $2 marketable buy must be submitted: %v", err)
+		t.Fatalf("a $2 marketable buy at maxPrice=0.98 must be submitted: %v", err)
 	}
-	if fill.Shares != 2.0202 || math.Abs(fill.Cost-1.979796) > 1e-9 {
+	if fill.Shares != 2 || math.Abs(fill.Cost-1.96) > 1e-9 {
 		t.Fatalf("unexpected fill: %+v", fill)
 	}
-	// 2.0202 shares at the one-tick-raised 0.99 limit: the signed order must
-	// carry that share count, not a padded five-share one.
-	if !strings.Contains(submittedOrder, `"takerAmount":"2020200"`) {
-		t.Fatalf("signed order does not carry the dollar-sized shares: %s", submittedOrder)
+	if !strings.Contains(submittedOrder, `"takerAmount":"2000000"`) || !strings.Contains(submittedOrder, `"makerAmount":"1960000"`) {
+		t.Fatalf("signed order does not carry exact cent-aligned shares: %s", submittedOrder)
 	}
 	// The exchange compares the signed integer maker/taker ratio. It must still
 	// cross the original 0.98 ask, not the 0.9751 ratio the old plan signed.
@@ -1473,5 +1473,49 @@ func TestLateCollateralReadFromOldEndpointDoesNotRefillTheCache(t *testing.T) {
 	cached, err := executor.Collateral(context.Background())
 	if err != nil || cached.Amount != 50 {
 		t.Fatalf("old endpoint refilled the cache: %+v, err=%v", cached, err)
+	}
+}
+
+func TestQuoteExposesBestBidSpreadAndQuoteSellWalksBids(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/book":
+			_, _ = w.Write([]byte(`{"asset_id":"token-1","market":"condition-1","bids":[{"price":"0.95","size":"40"},{"price":"0.96","size":"60"}],"asks":[{"price":"0.98","size":"200"}],"min_order_size":"5","tick_size":"0.01","neg_risk":false}`))
+		case strings.HasPrefix(r.URL.Path, "/clob-markets/"):
+			_, _ = w.Write([]byte(`{"fd":{"r":"0.05","e":"1","to":true}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	executor := New(Config{CLOBURL: server.URL})
+	buyQuote, err := executor.Quote(context.Background(), "token-1", "condition-1", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if buyQuote.BestBid != 0.96 || buyQuote.BestAsk != 0.98 || math.Abs(buyQuote.SpreadBPS-200) > 1e-6 {
+		t.Fatalf("expected bid=0.96 ask=0.98 spread=200bps, got %+v", buyQuote)
+	}
+
+	sellQuote, err := executor.QuoteSell(context.Background(), "token-1", "condition-1", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 60 shares at 0.96 ($57.60) + 20 shares at 0.95 ($19.00) = $76.60, VWAP = 0.9575
+	if !sellQuote.FullyFilled || sellQuote.BestBid != 0.96 || sellQuote.BestAsk != 0.98 || sellQuote.LimitPrice != 0.95 {
+		t.Fatalf("unexpected sell quote prices: %+v", sellQuote)
+	}
+	if math.Abs(sellQuote.FillPrice-0.9575) > 1e-6 || math.Abs(sellQuote.GrossProceeds-76.6) > 1e-6 || sellQuote.Fee <= 0 {
+		t.Fatalf("unexpected sell quote proceeds/fee: %+v", sellQuote)
+	}
+
+	partialSell, err := executor.QuoteSell(context.Background(), "token-1", "condition-1", 150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if partialSell.FullyFilled || math.Abs(partialSell.AvailableShares-100) > 1e-9 {
+		t.Fatalf("expected partial sell quote when shares exceed bid depth: %+v", partialSell)
 	}
 }

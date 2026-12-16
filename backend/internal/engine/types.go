@@ -256,10 +256,30 @@ type Settings struct {
 	// which the stop triggers. 0.70 means "exit when the mark falls to 70% of
 	// the entry price", not an absolute price of 0.70.
 	StopLossRatio float64 `json:"stop_loss_ratio"`
-	// CryptoMinConfidence is the minimum outcome price required for automatic
-	// entry in crypto category markets, independent of MinPrice. It prevents
-	// entries on directional (Up/Down) markets whose implied win probability is
-	// below this threshold. Zero disables the guard.
+	// MaxPriceDriftBPS rejects an order when the real-time CLOB limit price
+	// exceeds the scan-time reference price by more than this many basis
+	// points, and caps the live order's maxPrice accordingly. Zero disables it.
+	MaxPriceDriftBPS float64 `json:"max_price_drift_bps"`
+	// MinNetYieldBPS is the minimum fee- and slippage-inclusive net yield (in
+	// basis points of total cost) required to open a position. Even when 0, the
+	// engine always enforces strictly positive expected net profit.
+	MinNetYieldBPS float64 `json:"min_net_yield_bps"`
+	// MaxSpreadBPS rejects orders on hollow books whose (BestAsk - BestBid) /
+	// BestAsk spread exceeds this many basis points. Zero disables the guard.
+	MaxSpreadBPS float64 `json:"max_spread_bps"`
+	// ShortTickPolicy controls price-print Up/Down candle markets:
+	// exclude_intraday (default, excludes 5m/15m/1h short-tick candles),
+	// exclude_all (excludes all Up/Down markets including daily), or allow.
+	ShortTickPolicy string `json:"short_tick_policy"`
+	// MaxConsecutiveLosses pauses automatic entries when the most recent N
+	// decided positions (excluding split refunds) are all net losses. Zero
+	// disables the circuit breaker.
+	MaxConsecutiveLosses int `json:"max_consecutive_losses"`
+	// MaxDailyLoss pauses automatic entries when net realized PnL over the
+	// trailing 24 hours falls to or below -MaxDailyLoss. Zero disables it.
+	MaxDailyLoss float64 `json:"max_daily_loss"`
+	// CryptoMinConfidence is the minimum outcome price required for entry in
+	// crypto or short-tick markets, independent of MinPrice. Zero disables it.
 	CryptoMinConfidence float64 `json:"crypto_min_confidence"`
 	// FeeModelVersion is managed by the server; clients must not set it.
 	FeeModelVersion int `json:"fee_model_version"`
@@ -284,6 +304,10 @@ const (
 	SportsPolicyExcludeGames = "exclude_games"
 	SportsPolicyExcludeAll   = "exclude_all"
 	SportsPolicyAllow        = "allow"
+
+	ShortTickPolicyExcludeIntraday = "exclude_intraday"
+	ShortTickPolicyExcludeAll      = "exclude_all"
+	ShortTickPolicyAllow           = "allow"
 )
 
 func validRadarCategory(value string) bool {
@@ -301,6 +325,15 @@ func validRadarCategory(value string) bool {
 func validSportsPolicy(value string) bool {
 	switch value {
 	case SportsPolicyExcludeGames, SportsPolicyExcludeAll, SportsPolicyAllow:
+		return true
+	default:
+		return false
+	}
+}
+
+func validShortTickPolicy(value string) bool {
+	switch value {
+	case "", ShortTickPolicyExcludeIntraday, ShortTickPolicyExcludeAll, ShortTickPolicyAllow:
 		return true
 	default:
 		return false
@@ -329,8 +362,11 @@ func DefaultSettings() Settings {
 		SportsPolicy:    SportsPolicyExcludeGames, MaxPriceChange24h: 0.10,
 		EntryWindowMinutes: 20, SportsEntryWindowMinutes: 5, CryptoEntryWindowSeconds: 60,
 		StopLossEnabled: false, StopLossRatio: DefaultStopLossRatio,
+		MaxPriceDriftBPS: 50, MinNetYieldBPS: 50, MaxSpreadBPS: 300,
+		ShortTickPolicy:      ShortTickPolicyExcludeIntraday,
+		MaxConsecutiveLosses: 3, MaxDailyLoss: 0,
 		CryptoMinConfidence: 0.50,
-		FeeModelVersion: FeeModelVersion,
+		FeeModelVersion:     FeeModelVersion,
 		// Polymarket stays enabled for existing installations; Predict.fun is
 		// opt-in because it was never traded by this build before.
 		Venues: map[market.Venue]VenueSettings{
@@ -391,6 +427,27 @@ func (s Settings) Validate() error {
 	}
 	if s.CryptoEntryWindowSeconds < 0 || s.CryptoEntryWindowSeconds > MaxCryptoEntryWindowSeconds {
 		return fmt.Errorf("加密尾盘下单窗口须为 0–%d 秒", MaxCryptoEntryWindowSeconds)
+	}
+	if s.MaxPriceDriftBPS < 0 || s.MaxPriceDriftBPS > 1000 ||
+		math.IsNaN(s.MaxPriceDriftBPS) || math.IsInf(s.MaxPriceDriftBPS, 0) {
+		return fmt.Errorf("实时价格漂移上限须为 0–1000 BPS")
+	}
+	if s.MinNetYieldBPS < 0 || s.MinNetYieldBPS > 5000 ||
+		math.IsNaN(s.MinNetYieldBPS) || math.IsInf(s.MinNetYieldBPS, 0) {
+		return fmt.Errorf("最低净收益率门槛须为 0–5000 BPS")
+	}
+	if s.MaxSpreadBPS < 0 || s.MaxSpreadBPS > 5000 ||
+		math.IsNaN(s.MaxSpreadBPS) || math.IsInf(s.MaxSpreadBPS, 0) {
+		return fmt.Errorf("盘口买卖价差上限须为 0–5000 BPS")
+	}
+	if !validShortTickPolicy(s.ShortTickPolicy) {
+		return fmt.Errorf("短周期涨跌盘策略无效")
+	}
+	if s.MaxConsecutiveLosses < 0 || s.MaxConsecutiveLosses > 100 {
+		return fmt.Errorf("连续亏损熔断阈值须为 0–100 笔")
+	}
+	if s.MaxDailyLoss < 0 || math.IsNaN(s.MaxDailyLoss) || math.IsInf(s.MaxDailyLoss, 0) {
+		return fmt.Errorf("24 小时亏损熔断上限不能小于 0")
 	}
 	if s.CryptoMinConfidence < 0 || s.CryptoMinConfidence > 1 ||
 		math.IsNaN(s.CryptoMinConfidence) || math.IsInf(s.CryptoMinConfidence, 0) {
@@ -1052,6 +1109,8 @@ type Opportunity struct {
 	Category       string   `json:"category"`
 	SportsGame     bool     `json:"sports_game"`
 	OvertimeRisk   bool     `json:"overtime_risk"`
+	UpOrDown       bool     `json:"up_or_down,omitempty"`
+	ShortTick      bool     `json:"short_tick,omitempty"`
 	PriceChange24h *float64 `json:"price_change_24h,omitempty"`
 	// Version is the market's Polymarket protocol version ("v1" or "v2"). Live
 	// orders are refused for "v2" because those markets settle through
@@ -1096,7 +1155,9 @@ type OpportunityQuote struct {
 	Venue       market.Venue    `json:"venue"`
 	Currency    market.Currency `json:"currency"`
 	Amount      float64         `json:"amount"`
+	BestBid     float64         `json:"best_bid"`
 	BestAsk     float64         `json:"best_ask"`
+	SpreadBPS   float64         `json:"spread_bps"`
 	// LimitPrice is the worst touched level, tick-ceiled. The live order is
 	// rejected when this exceeds the strategy's max_price, even if the average
 	// fill price is lower.
@@ -1115,9 +1176,12 @@ type OpportunityQuote struct {
 	AvailableNotional float64 `json:"available_notional"`
 	FullyFilled       bool    `json:"fully_filled"`
 	// ExceedsMaxPrice marks a fill price the strategy's max_price would reject.
-	ExceedsMaxPrice bool      `json:"exceeds_max_price"`
-	MaxPrice        float64   `json:"max_price"`
-	QuotedAt        time.Time `json:"quoted_at"`
+	ExceedsMaxPrice  bool      `json:"exceeds_max_price"`
+	ExceedsMaxDrift  bool      `json:"exceeds_max_drift,omitempty"`
+	ExceedsMaxSpread bool      `json:"exceeds_max_spread,omitempty"`
+	BelowMinNetYield bool      `json:"below_min_net_yield,omitempty"`
+	MaxPrice         float64   `json:"max_price"`
+	QuotedAt         time.Time `json:"quoted_at"`
 }
 
 type Position struct {
@@ -1311,12 +1375,13 @@ type ScanOptions struct {
 // therefore not bought again. SkippedBook counts markets skipped because the
 // real-time orderbook had no available asks at evaluation time.
 type ScanSummary struct {
-	AccountID    int64  `json:"account_id"`
-	Execute      bool   `json:"execute"`
-	OrdersPlaced int    `json:"orders_placed"`
-	SkippedHeld  int    `json:"skipped_held"`
-	SkippedBook  int    `json:"skipped_book,omitempty"`
-	Error        string `json:"error,omitempty"`
+	AccountID      int64  `json:"account_id"`
+	Execute        bool   `json:"execute"`
+	OrdersPlaced   int    `json:"orders_placed"`
+	SkippedHeld    int    `json:"skipped_held"`
+	SkippedBook    int    `json:"skipped_book,omitempty"`
+	CircuitBreaker string `json:"circuit_breaker,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 type PositionList struct {
@@ -1369,8 +1434,10 @@ type PositionSummary struct {
 	MarketID    string
 	EventID     string
 	Status      string
+	ExitKind    string
 	Cost        float64
 	RealizedPNL float64
+	ClosedAt    *time.Time
 }
 
 // EffectiveVenue returns VenuePolymarket when Venue is not set, matching the

@@ -153,12 +153,13 @@ func (s *SQLite) SettlePosition(ctx context.Context, p engine.Position, order en
 
 // ListPositionSummaries returns a lightweight projection of all positions for
 // one account. It loads only the fields needed for the auto-trade exposure loop
-// (venue, market, event, status, cost, realized PNL), skipping question text,
-// outcome text, and other display-only columns. This keeps the scan efficient
-// as the position history grows.
+// and loss circuit breakers (venue, market, event, status, exit_kind, cost,
+// realized PNL, closed_at), skipping question text, outcome text, and other
+// display-only columns. This keeps the scan efficient as the position history
+// grows.
 func (s *SQLite) ListPositionSummaries(ctx context.Context, accountID int64) ([]engine.PositionSummary, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT venue, market_id, event_id, status, cost, realized_pnl
+		`SELECT venue, market_id, event_id, status, exit_kind, cost, realized_pnl, closed_at
 		 FROM positions WHERE account_id = ? ORDER BY id DESC`,
 		accountID)
 	if err != nil {
@@ -168,8 +169,16 @@ func (s *SQLite) ListPositionSummaries(ctx context.Context, accountID int64) ([]
 	var summaries []engine.PositionSummary
 	for rows.Next() {
 		var p engine.PositionSummary
-		if err := rows.Scan(&p.Venue, &p.MarketID, &p.EventID, &p.Status, &p.Cost, &p.RealizedPNL); err != nil {
+		var closedAt sql.NullString
+		if err := rows.Scan(&p.Venue, &p.MarketID, &p.EventID, &p.Status, &p.ExitKind, &p.Cost, &p.RealizedPNL, &closedAt); err != nil {
 			return nil, err
+		}
+		if closedAt.Valid {
+			parsed, err := parseTime(closedAt.String)
+			if err != nil {
+				return nil, err
+			}
+			p.ClosedAt = &parsed
 		}
 		summaries = append(summaries, p)
 	}

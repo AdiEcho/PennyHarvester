@@ -556,6 +556,14 @@ func (e *Executor) buy(ctx context.Context, inst venue.ProtocolOrder, amount, ma
 	if plan.available+1e-9 < amount {
 		return engine.LiveFill{}, fmt.Errorf("构建实盘买单: 盘口深度不足，需要 %.4f USDC，可用 %.4f USDC", amount, plan.available)
 	}
+	expectedNotional, expectedFee, expectErr := expectedBuyExecution(schedule, plan)
+	if expectErr != nil {
+		return engine.LiveFill{}, fmt.Errorf("构建实盘买单: %w", expectErr)
+	}
+	if plan.shares <= expectedNotional+expectedFee+1e-9 {
+		return engine.LiveFill{}, fmt.Errorf("%w: 扣除盘口滑点与手续费后预期净收益不大于 0（成本 %.4f ≥ 赔付 %.4f USDC），拒绝下单",
+			engine.ErrInvalidOrder, expectedNotional+expectedFee, plan.shares)
+	}
 	order := clobclient.UserOrder{TokenID: tokenID, Side: clobclient.SideBuy, Price: plan.limitPrice, Shares: plan.shares, OrderType: clobclient.OrderTypeFAK}
 	// The builder code is serialized into the signed order, so it has to be set
 	// before signing; it is what attributes the matched trade to the builder.
@@ -871,13 +879,14 @@ func (e *Executor) EstimateBuyFee(ctx context.Context, conditionID string, amoun
 // and the venue fact sheet cannot drift apart.
 var polymarketMinBuyNotional = venue.PolymarketCapabilities().MinNotional
 
-// askLevel is one parsed ask level on the book.
+// askLevel is one parsed price level on the book.
 type askLevel struct{ price, size float64 }
 
 // buyPlan is the FAK order a dollar amount becomes against the live ask book:
 // the worst touched level ceiled to the tick, and the shares that budget buys.
 type buyPlan struct {
 	levels     []askLevel // asks sorted by price, cheapest first
+	bestBid    float64    // highest resting bid on the book, 0 when empty
 	available  float64    // USDC the whole ask side can absorb
 	limitPrice float64    // worst touched ask, ceiled to the market tick
 	shares     float64
@@ -886,13 +895,31 @@ type buyPlan struct {
 // planMarketBuy sizes a FAK marketable BUY from the real ask book.
 //
 // It mirrors clobclient.MarketBuyOrder (worst touched level, tick-ceiled limit
-// price, shares floored to four decimals) with one deliberate difference: it
-// enforces Polymarket's dollar floor rather than the book's min_order_size.
-// min_order_size is the five-share floor for resting limit orders; a marketable
-// BUY is sized in USDC and the exchange only requires one dollar, which is why
-// the web UI fills a $2 buy at 0.98 (2.04 shares) while the SDK refuses it.
+// price, shares floored to four decimals) with two deliberate improvements:
+//  1. It enforces Polymarket's $1 dollar floor rather than resting min_order_size.
+//  2. When 2-decimal cent flooring on a small dollar order (e.g. $2 at 0.98)
+//     makes signedNotional/shares dip below the ask, it first steps shares down
+//     within 10% of the budget to land on an exact cent multiple at the SAME
+//     limitPrice, avoiding an unnecessary +1 tick (+100 bps) limit bump.
 func alignTick(price, tick float64) float64 {
-	return math.Round(price/tick) * tick
+	if tick <= 0 {
+		return price
+	}
+	aligned := math.Round(price/tick) * tick
+	if decimals := venue.PriceDecimalsForTick(tick); decimals > 0 {
+		scale := math.Pow10(decimals)
+		return math.Round(aligned*scale) / scale
+	}
+	return aligned
+}
+
+// floorTick rounds price down to a whole tick without float drift dropping an
+// already tick-aligned price by an extra tick.
+func floorTick(price, tick float64) float64 {
+	if tick <= 0 {
+		return price
+	}
+	return alignTick(math.Floor(price/tick+1e-9)*tick, tick)
 }
 
 // ceilTick rounds price up to the next tick without letting float noise
@@ -901,10 +928,64 @@ func ceilTick(price, tick float64) float64 {
 	return alignTick(math.Ceil(price/tick-1e-9)*tick, tick)
 }
 
+// exactCentBuyShares searches for the largest 4-decimal share count within
+// [max(minNotional, 0.90*budget), budget] whose cent-floored signed notional at
+// limitPrice crosses requiredPrice without bumping limitPrice up a tick.
+func exactCentBuyShares(budget, limitPrice, requiredPrice, minNotional float64) (shares, signedNotional float64, ok bool) {
+	const shareScale = 10_000
+	maxShares := math.Floor((budget/limitPrice)*shareScale+1e-9) / shareScale
+	if maxShares <= 0 {
+		return 0, 0, false
+	}
+	sn := signedBuyNotional(limitPrice, maxShares)
+	if sn >= minNotional-1e-9 && sn/maxShares+1e-9 >= requiredPrice {
+		return maxShares, sn, true
+	}
+	floorBudget := math.Max(minNotional, budget*0.90)
+	maxCents := int(math.Floor(budget*100 + 1e-9))
+	minCents := int(math.Ceil(floorBudget*100 - 1e-9))
+	for cents := maxCents; cents >= minCents && cents > 0; cents-- {
+		target := float64(cents) / 100.0
+		base := math.Floor((target/limitPrice)*shareScale+1e-9) / shareScale
+		for _, candidate := range []float64{base + 1.0/shareScale, base} {
+			candidate = math.Round(candidate*shareScale) / shareScale
+			if candidate <= 0 || candidate > maxShares+1e-12 || limitPrice*candidate > budget+1e-9 {
+				continue
+			}
+			candSN := signedBuyNotional(limitPrice, candidate)
+			if candSN+1e-9 >= minNotional && candSN/candidate+1e-9 >= requiredPrice {
+				return candidate, candSN, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// signedBuyNotional mirrors Polymarket's FAK buy collateral quantization: round
+// price*shares to 6 decimals, then floor to 0.01 USDC.
+func signedBuyNotional(limitPrice, shares float64) float64 {
+	maker, taker, err := pmorder.Amounts("BUY", limitPrice, shares, "FAK")
+	if err != nil || maker.Sign() <= 0 || taker.Sign() <= 0 {
+		return math.Floor(limitPrice*shares*100) / 100
+	}
+	return float64(maker.Int64()) / 1_000_000
+}
+
 func planMarketBuy(ctx context.Context, client *clobclient.Client, tokenID string, amount float64) (buyPlan, error) {
 	book, err := client.OrderBook(ctx, tokenID)
 	if err != nil {
 		return buyPlan{}, fmt.Errorf("读取实盘订单簿: %w", err)
+	}
+	bestBid := 0.0
+	for _, bid := range book.Bids {
+		price, priceErr := strconv.ParseFloat(bid.Price, 64)
+		size, sizeErr := strconv.ParseFloat(bid.Size, 64)
+		if priceErr != nil || sizeErr != nil || price <= 0 || price >= 1 || size <= 0 {
+			continue
+		}
+		if price > bestBid {
+			bestBid = price
+		}
 	}
 	levels := make([]askLevel, 0, len(book.Asks))
 	for _, ask := range book.Asks {
@@ -931,9 +1012,9 @@ func planMarketBuy(ctx context.Context, client *clobclient.Client, tokenID strin
 	// The limit price is the worst level the budget touches, tick-ceiled. Risk
 	// checks compare it against max_price, so it stays separate from the
 	// average fill price the quote reports.
-	remaining, limitPrice := budget, levels[0].price
+	remaining, worstAsk := budget, levels[0].price
 	for _, level := range levels {
-		limitPrice = level.price
+		worstAsk = level.price
 		remaining -= level.price * level.size
 		if remaining <= 0 {
 			break
@@ -958,46 +1039,44 @@ func planMarketBuy(ctx context.Context, client *clobclient.Client, tokenID strin
 			tick = refreshed
 		}
 	}
-	limitPrice = ceilTick(limitPrice, tick)
+	limitPrice := ceilTick(worstAsk, tick)
 	if limitPrice <= 0 || limitPrice >= 1 {
 		return buyPlan{}, fmt.Errorf("盘口价格 %.6f 无法成交", limitPrice)
 	}
-	// The exchange keeps four decimals for a FAK buy's share amount and floors
-	// the signed USDC amount to cents. A price of 0.98 with 2.0408 shares signs
-	// as $1.99 / 2.0408 = 0.9751, below the limit, and the exchange rejects it.
-	// Raise the signed limit by whole ticks (and resize the shares to stay in
-	// budget) until the signed maker/taker ratio still crosses the ask.
 	const shareScale = 10_000
 	bestAsk := levels[0].price
+	minimum := polymarketMinBuyNotional
 	shares, signedNotional := 0.0, 0.0
-	for {
-		shares = math.Floor((budget/limitPrice)*shareScale) / shareScale
-		if shares <= 0 {
-			return buyPlan{}, fmt.Errorf("盘口深度不足，无法买入")
-		}
-		signedNotional = math.Floor(limitPrice*shares*100) / 100
-		if signedNotional/shares+1e-9 >= bestAsk {
-			break
-		}
-		limitPrice = alignTick(limitPrice+tick, tick)
-		if limitPrice >= 1 {
-			break
+	if exactShares, exactSN, ok := exactCentBuyShares(budget, limitPrice, bestAsk, minimum); ok {
+		shares = exactShares
+		signedNotional = exactSN
+	} else {
+		for {
+			shares = math.Floor((budget/limitPrice)*shareScale) / shareScale
+			if shares <= 0 {
+				return buyPlan{}, fmt.Errorf("盘口深度不足，无法买入")
+			}
+			signedNotional = signedBuyNotional(limitPrice, shares)
+			if signedNotional/shares+1e-9 >= bestAsk {
+				break
+			}
+			limitPrice = alignTick(limitPrice+tick, tick)
+			if limitPrice >= 1 {
+				break
+			}
 		}
 	}
-	if minimum := polymarketMinBuyNotional; minimum > 0 && signedNotional+1e-9 < minimum {
+	if minimum > 0 && signedNotional+1e-9 < minimum {
 		return buyPlan{}, fmt.Errorf("下单金额 %.2f USDC 低于市场最小下单额 %.2f USDC（卖盘深度 %.4f USDC）", signedNotional, minimum, available)
 	}
-	// When limitPrice bumped to 1.0 (ceiling), the main loop exits without
+	// When limitPrice bumped to 1.0 (ceiling), the fallback loop exits without
 	// finding a valid signed ratio. Roll back one tick and step down shares in
 	// 0.01 increments until the signed-notional ratio is satisfied.
-	// Example: bestAsk=0.99, tick=0.01, budget=2.00 → shares=2.0202 gives
-	// signedNotional=1.99, ratio=0.9851 (fails); stepping to shares=2.00 gives
-	// signedNotional=1.98, ratio=0.99 ✓.
 	if signedNotional/shares+1e-9 < bestAsk {
 		if prev := alignTick(limitPrice-tick, tick); prev > 0 && prev < 1 {
 			limitPrice = prev
 			for s := math.Floor(budget/limitPrice*100) / 100; s > 0; s -= 0.01 {
-				sn := math.Floor(limitPrice*s*100) / 100
+				sn := signedBuyNotional(limitPrice, s)
 				if sn > 0 && sn/s+1e-9 >= bestAsk {
 					shares = s
 					signedNotional = sn
@@ -1006,10 +1085,35 @@ func planMarketBuy(ctx context.Context, client *clobclient.Client, tokenID strin
 			}
 		}
 	}
+	if minimum > 0 && signedNotional+1e-9 < minimum {
+		return buyPlan{}, fmt.Errorf("下单金额 %.2f USDC 低于市场最小下单额 %.2f USDC（卖盘深度 %.4f USDC）", signedNotional, minimum, available)
+	}
 	if signedNotional/shares+1e-9 < bestAsk {
 		return buyPlan{}, fmt.Errorf("盘口价格 %.6f 按最小价位签名后无法成交", bestAsk)
 	}
-	return buyPlan{levels: levels, available: available, limitPrice: limitPrice, shares: shares}, nil
+	return buyPlan{levels: levels, bestBid: bestBid, available: available, limitPrice: limitPrice, shares: shares}, nil
+}
+
+func expectedBuyExecution(schedule clobclient.FeeSchedule, plan buyPlan) (notional, fee float64, err error) {
+	unfilled := plan.shares
+	filled := make([]fillLevel, 0, len(plan.levels))
+	for _, level := range plan.levels {
+		take := math.Min(unfilled, level.size)
+		if take <= 0 {
+			break
+		}
+		notional += take * level.price
+		filled = append(filled, fillLevel{shares: take, price: level.price})
+		unfilled -= take
+	}
+	if unfilled > 1e-6 {
+		return 0, 0, fmt.Errorf("盘口深度不足，无法覆盖 %.4f 份", plan.shares)
+	}
+	fee, err = feeFromLevels(schedule, filled)
+	if err != nil {
+		return 0, 0, err
+	}
+	return notional, fee, nil
 }
 
 // Quote estimates the result of a live FAK market buy using the real CLOB ask
@@ -1046,30 +1150,120 @@ func (e *Executor) Quote(ctx context.Context, tokenID, conditionID string, amoun
 
 	// Walk the book again: a FAK order pays each maker its own ask, not the
 	// limit price for every share.
-	notional, unfilled := 0.0, plan.shares
-	filled := make([]fillLevel, 0, len(plan.levels))
-	for _, level := range plan.levels {
+	notional, fee, err := expectedBuyExecution(schedule, plan)
+	if err != nil {
+		return engine.LiveQuote{}, err
+	}
+	fillPrice := math.Round((notional/plan.shares)*1e6) / 1e6
+	rate, _ := feeRate(schedule)
+	bestAsk := plan.levels[0].price
+	spreadBPS := 0.0
+	if plan.bestBid > 0 && bestAsk >= plan.bestBid {
+		spreadBPS = math.Round((bestAsk-plan.bestBid)*10000*100) / 100
+	}
+	return engine.LiveQuote{
+		BestBid: plan.bestBid, BestAsk: bestAsk, SpreadBPS: spreadBPS,
+		LimitPrice: plan.limitPrice, FillPrice: fillPrice,
+		Shares: plan.shares, Notional: notional, Fee: fee, FeeRate: rate,
+		AvailableNotional: plan.available, FullyFilled: plan.available+1e-9 >= amount,
+	}, nil
+}
+
+// QuoteSell estimates the executable proceeds of selling shares into the live
+// CLOB bid book using the market's real taker fee schedule. It never requires
+// private-key credentials, so both paper stop-loss simulation and anti-whipsaw
+// verification can inspect the real bid side before exiting.
+func (e *Executor) QuoteSell(ctx context.Context, tokenID, conditionID string, shares float64) (venue.SellQuote, error) {
+	if e == nil {
+		return venue.SellQuote{}, fmt.Errorf("未配置实盘执行器")
+	}
+	if strings.TrimSpace(tokenID) == "" || strings.TrimSpace(conditionID) == "" {
+		return venue.SellQuote{}, fmt.Errorf("token 与 condition 必须有效")
+	}
+	if shares <= 0 || math.IsNaN(shares) || math.IsInf(shares, 0) {
+		return venue.SellQuote{}, fmt.Errorf("卖出份额必须为有限正数")
+	}
+	e.mu.Lock()
+	client, err := e.readClientLocked()
+	e.mu.Unlock()
+	if err != nil {
+		return venue.SellQuote{}, err
+	}
+	book, err := client.OrderBook(ctx, tokenID)
+	if err != nil {
+		return venue.SellQuote{}, fmt.Errorf("读取实盘订单簿: %w", err)
+	}
+	bestAsk := 0.0
+	for _, ask := range book.Asks {
+		price, priceErr := strconv.ParseFloat(ask.Price, 64)
+		size, sizeErr := strconv.ParseFloat(ask.Size, 64)
+		if priceErr != nil || sizeErr != nil || price <= 0 || price >= 1 || size <= 0 {
+			continue
+		}
+		if bestAsk == 0 || price < bestAsk {
+			bestAsk = price
+		}
+	}
+	bids := make([]askLevel, 0, len(book.Bids))
+	for _, bid := range book.Bids {
+		price, priceErr := strconv.ParseFloat(bid.Price, 64)
+		size, sizeErr := strconv.ParseFloat(bid.Size, 64)
+		if priceErr != nil || sizeErr != nil || price <= 0 || price >= 1 || size <= 0 {
+			continue
+		}
+		bids = append(bids, askLevel{price: price, size: size})
+	}
+	if len(bids) == 0 {
+		return venue.SellQuote{}, fmt.Errorf("订单簿没有可用买盘")
+	}
+	sort.Slice(bids, func(i, j int) bool { return bids[i].price > bids[j].price })
+	schedule, err := client.FeeSchedule(ctx, conditionID)
+	if err != nil {
+		return venue.SellQuote{}, fmt.Errorf("读取实盘手续费: %w", err)
+	}
+	availableShares := 0.0
+	for _, level := range bids {
+		availableShares += level.size
+	}
+	target := math.Min(shares, availableShares)
+	unfilled := target
+	gross := 0.0
+	worstBid := bids[0].price
+	filled := make([]fillLevel, 0, len(bids))
+	for _, level := range bids {
 		take := math.Min(unfilled, level.size)
 		if take <= 0 {
 			break
 		}
-		notional += take * level.price
+		worstBid = level.price
+		gross += take * level.price
 		filled = append(filled, fillLevel{shares: take, price: level.price})
 		unfilled -= take
 	}
-	if unfilled > 1e-6 {
-		return engine.LiveQuote{}, fmt.Errorf("盘口深度不足，无法覆盖 %.4f 份", plan.shares)
+	covered := target - unfilled
+	if covered <= 0 {
+		return venue.SellQuote{}, fmt.Errorf("订单簿买盘深度不足")
 	}
-	fillPrice := math.Round((notional/plan.shares)*1e6) / 1e6
+	if parsedTick, tickErr := strconv.ParseFloat(strings.TrimSpace(book.TickSize), 64); tickErr == nil && parsedTick > 0 {
+		worstBid = floorTick(worstBid, parsedTick)
+	}
 	fee, err := feeFromLevels(schedule, filled)
 	if err != nil {
-		return engine.LiveQuote{}, err
+		return venue.SellQuote{}, err
 	}
 	rate, _ := feeRate(schedule)
-	return engine.LiveQuote{
-		BestAsk: plan.levels[0].price, LimitPrice: plan.limitPrice, FillPrice: fillPrice,
-		Shares: plan.shares, Notional: notional, Fee: fee, FeeRate: rate,
-		AvailableNotional: plan.available, FullyFilled: plan.available+1e-9 >= amount,
+	return venue.SellQuote{
+		BestBid:         bids[0].price,
+		BestAsk:         bestAsk,
+		LimitPrice:      worstBid,
+		FillPrice:       math.Round((gross/covered)*1e6) / 1e6,
+		Shares:          covered,
+		AvailableShares: availableShares,
+		GrossProceeds:   gross,
+		Fee:             fee,
+		FeeRate:         rate,
+		NetProceeds:     math.Max(gross-fee, 0),
+		FullyFilled:     availableShares+1e-9 >= shares,
 	}, nil
 }
 

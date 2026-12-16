@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"pennyharvester/backend/internal/market"
+	"pennyharvester/backend/internal/venue"
 )
 
 func (e *Engine) Opportunities() OpportunityList {
@@ -128,18 +129,30 @@ func (e *Engine) QuoteOpportunity(ctx context.Context, accountID int64, tokenID 
 		grossYield = (1 - quote.FillPrice) / quote.FillPrice
 	}
 	v := target.EffectiveVenue()
+	exceedsMaxDrift := settings.MaxPriceDriftBPS > 0 && target.Price > 0 &&
+		(quote.LimitPrice-target.Price) > settings.MaxPriceDriftBPS/10000+1e-9
+	_, hasTwoSidedBook := exec.(venue.SellQuoter)
+	exceedsMaxSpread := settings.MaxSpreadBPS > 0 &&
+		(quote.SpreadBPS > settings.MaxSpreadBPS+1e-9 || (hasTwoSidedBook && quote.BestBid <= 0))
+	belowMinNetYield := netProfit <= 1e-9 ||
+		(settings.MinNetYieldBPS > 0 && netYield*10000+1e-9 < settings.MinNetYieldBPS)
 	return OpportunityQuote{
 		TokenID: target.TokenID, ConditionID: target.ConditionID,
 		Venue: v, Currency: target.EffectiveCurrency(), Amount: roundForVenue(v, amount),
-		BestAsk: quote.BestAsk, LimitPrice: quote.LimitPrice, FillPrice: quote.FillPrice,
+		BestBid: quote.BestBid, BestAsk: quote.BestAsk, SpreadBPS: quote.SpreadBPS,
+		LimitPrice: quote.LimitPrice, FillPrice: quote.FillPrice,
 		Shares: roundForVenue(v, quote.Shares), Notional: roundForVenue(v, quote.Notional),
 		FeeRate: quote.FeeRate, Fee: roundForVenue(v, quote.Fee),
 		TotalCost: roundForVenue(v, totalCost), Payout: roundForVenue(v, payout),
 		NetProfit: roundForVenue(v, netProfit), NetYield: netYield,
 		GrossYield: grossYield, AvailableNotional: roundForVenue(v, quote.AvailableNotional),
-		FullyFilled:     quote.FullyFilled,
-		ExceedsMaxPrice: quote.LimitPrice > settings.MaxPrice+1e-9, MaxPrice: settings.MaxPrice,
-		QuotedAt: time.Now().UTC(),
+		FullyFilled:      quote.FullyFilled,
+		ExceedsMaxPrice:  quote.LimitPrice > settings.MaxPrice+1e-9,
+		ExceedsMaxDrift:  exceedsMaxDrift,
+		ExceedsMaxSpread: exceedsMaxSpread,
+		BelowMinNetYield: belowMinNetYield,
+		MaxPrice:         settings.MaxPrice,
+		QuotedAt:         time.Now().UTC(),
 	}, nil
 }
 

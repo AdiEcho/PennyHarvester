@@ -34,11 +34,16 @@ func (c Category) Valid() bool {
 // match/event, while a season-long futures market (for example an F1 champion)
 // is Sports but not a game. OvertimeRisk is set for games because their result
 // can change in overtime, extra time, a shootout or a deciding map/set.
+// UpOrDown marks price-print candle markets ("Bitcoin Up or Down..."), and
+// ShortTick marks intraday sub-day windows (5m/15m/1h) where HFT adverse
+// selection and taker fees produce structurally negative EV for REST takers.
 type Classification struct {
 	Category     Category
 	Sports       bool
 	SportsGame   bool
 	OvertimeRisk bool
+	UpOrDown     bool
+	ShortTick    bool
 }
 
 // categoryPriority keeps the most specific tag when an event carries several
@@ -95,6 +100,14 @@ var categoryBySlug = map[string]Category{
 	"bitcoin":       CategoryCrypto,
 	"ethereum":      CategoryCrypto,
 	"solana":        CategoryCrypto,
+	"bnb":           CategoryCrypto,
+	"dogecoin":      CategoryCrypto,
+	"doge":          CategoryCrypto,
+	"xrp":           CategoryCrypto,
+	"ripple":        CategoryCrypto,
+	"altcoins":      CategoryCrypto,
+	"defi":          CategoryCrypto,
+	"nft":           CategoryCrypto,
 	"stablecoins":   CategoryCrypto,
 	"airdrops":      CategoryCrypto,
 
@@ -133,11 +146,15 @@ var (
 	// spread, total and period market titles.
 	sportsGamePattern   = regexp.MustCompile(`(?i)(\bvs\.?\b|\bbeat (?:the|by)\b|\bwin on \d{4}-\d{2}-\d{2}\b|^\s*(?:spread|total|moneyline|o/u|over/under)\b|\b(?:halftime|first half|second half|1st half|2nd half|quarter|period|inning|map \d|set \d|game \d)\b|\bmatchup\b|\bexact score\b|\bboth teams to score\b|\bfirst team to score\b|\bteam totals?\b|\bplayer props?\b)`)
 	sportsLeaguePattern = regexp.MustCompile(`(?i)\b(nba|nfl|nhl|mlb|ncaa|ufc|mma|f1|formula 1|epl|premier league|champions league|la liga|serie a|bundesliga|ligue 1|soccer|basketball|baseball|hockey|tennis|golf|cricket|rugby|cs2|counter-strike|league of legends|valorant|dota)\b`)
+	cryptoAssetPattern  = regexp.MustCompile(`(?i)\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|dogecoin|doge|bnb|crypto|stablecoin|airdrop|fdv)\b`)
+	upOrDownPattern     = regexp.MustCompile(`(?i)(\bup\s+or\s+down\b|\bup[-_]down\b|\bupdown\b)`)
+	intradayTickPattern = regexp.MustCompile(`(?i)(\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\bupdown[-_](?:\d+[mh]|hourly)\b|\b(?:5|15|30)[-\s]?min(?:ute)?s?\b)`)
+	shortUpDownSlug     = regexp.MustCompile(`(?i)\bupdown[-_](?:\d+[mh]|hourly)\b`)
 )
 
-// Classify derives a category and the sports risk flags. Event tags are
-// authoritative when present; the fallbacks keep the radar useful if the
-// optional tag request fails or an upstream response omits tags.
+// Classify derives a category and the sports / short-tick risk flags. Event
+// tags are authoritative when present; the fallbacks keep the radar useful if
+// the optional tag request fails or an upstream response omits tags.
 func Classify(m Market, tags []Tag) Classification {
 	category := CategoryOther
 	for _, tag := range tags {
@@ -151,8 +168,13 @@ func Classify(m Market, tags []Tag) Classification {
 	}
 
 	text := marketText(m)
-	if category == CategoryOther && (m.GameStartTime != nil || sportsLeaguePattern.MatchString(text)) {
-		category = CategorySports
+	if category == CategoryOther {
+		switch {
+		case m.GameStartTime != nil || sportsLeaguePattern.MatchString(text):
+			category = CategorySports
+		case cryptoAssetPattern.MatchString(text):
+			category = CategoryCrypto
+		}
 	}
 
 	sports := category == CategorySports
@@ -168,11 +190,16 @@ func Classify(m Market, tags []Tag) Classification {
 		game = sportsGamePattern.MatchString(text)
 	}
 
+	upOrDown := upOrDownPattern.MatchString(text)
+	shortTick := (upOrDown && intradayTickPattern.MatchString(text)) || shortUpDownSlug.MatchString(text)
+
 	return Classification{
 		Category:     category,
 		Sports:       sports,
 		SportsGame:   game,
 		OvertimeRisk: sports && game,
+		UpOrDown:     upOrDown,
+		ShortTick:    shortTick,
 	}
 }
 
@@ -189,7 +216,8 @@ func categoryForTag(tag Tag) (Category, bool) {
 		return CategorySports, true
 	case strings.Contains(label, "politic") || strings.Contains(label, "election"):
 		return CategoryPolitics, true
-	case strings.Contains(label, "crypto") || strings.Contains(label, "bitcoin"):
+	case strings.Contains(label, "crypto") || strings.Contains(label, "bitcoin") ||
+		strings.Contains(label, "ethereum") || strings.Contains(label, "solana"):
 		return CategoryCrypto, true
 	case strings.Contains(label, "financ") || strings.Contains(label, "business") || strings.Contains(label, "econom"):
 		return CategoryFinance, true

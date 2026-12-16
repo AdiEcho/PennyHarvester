@@ -65,7 +65,15 @@ func (e *Engine) classifyOpportunities(ctx context.Context, opportunities []Oppo
 		opportunity.Category = string(classification.Category)
 		opportunity.SportsGame = classification.SportsGame
 		opportunity.OvertimeRisk = classification.OvertimeRisk
+		opportunity.UpOrDown = classification.UpOrDown
+		opportunity.ShortTick = classification.ShortTick
 		if sportsPolicyExcludes(classification, settings.SportsPolicy) {
+			continue
+		}
+		if shortTickPolicyExcludes(classification, settings.ShortTickPolicy) {
+			continue
+		}
+		if cryptoConfidenceExcludes(classification, opportunity.Price, settings.CryptoMinConfidence) {
 			continue
 		}
 		filtered = append(filtered, opportunity)
@@ -82,6 +90,27 @@ func sportsPolicyExcludes(classification market.Classification, policy string) b
 	default:
 		return false
 	}
+}
+
+func shortTickPolicyExcludes(classification market.Classification, policy string) bool {
+	switch policy {
+	case "", ShortTickPolicyExcludeIntraday:
+		return classification.ShortTick
+	case ShortTickPolicyExcludeAll:
+		return classification.ShortTick || classification.UpOrDown
+	default:
+		return false
+	}
+}
+
+func cryptoConfidenceExcludes(classification market.Classification, price, minConfidence float64) bool {
+	if minConfidence <= 0 {
+		return false
+	}
+	if classification.Category != market.CategoryCrypto && !classification.ShortTick {
+		return false
+	}
+	return price < minConfidence-1e-9
 }
 
 func (e *Engine) classifyMarket(ctx context.Context, item market.Market) market.Classification {
@@ -107,4 +136,21 @@ func enforceSportsPolicy(classification market.Classification, policy string) er
 		return fmt.Errorf("%w: 体育赛事盘口可能包含加时/延长赛，已在参数设置中排除", ErrInvalidOrder)
 	}
 	return fmt.Errorf("%w: 体育分类已在参数设置中排除", ErrInvalidOrder)
+}
+
+func enforceShortTickPolicy(classification market.Classification, policy string) error {
+	if !shortTickPolicyExcludes(classification, policy) {
+		return nil
+	}
+	if classification.ShortTick {
+		return fmt.Errorf("%w: 日内短周期（5m/15m/1h）涨跌盘存在高频逆向选择与手续费负期望，已在参数设置中排除", ErrInvalidOrder)
+	}
+	return fmt.Errorf("%w: 涨跌（Up or Down）盘口已在参数设置中排除", ErrInvalidOrder)
+}
+
+func enforceCryptoConfidence(classification market.Classification, price, minConfidence float64) error {
+	if !cryptoConfidenceExcludes(classification, price, minConfidence) {
+		return nil
+	}
+	return fmt.Errorf("%w: 加密/短周期市场参考价 %.4f 低于最低置信度 %.4f", ErrInvalidOrder, price, minConfidence)
 }

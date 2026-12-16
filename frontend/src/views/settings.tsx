@@ -20,9 +20,27 @@ import {
 import { api } from '@/lib/api'
 import { useAccount } from '@/lib/account-context'
 import { usePolling } from '@/hooks/usePolling'
-import type { Account, AccountMode, Settings, Venue, VenueSettings } from '@/types'
-import type { Currency } from '@/lib/venue'
+import type { Account, AccountMode, Settings, Venue } from '@/types'
 import { fmtMoney, VENUES, venueLabel, venueMeta, venueOf } from '@/lib/venue'
+import {
+  toDraft,
+  toPayload,
+  type Draft,
+  type FieldErrors,
+  type NumericKey,
+  type SelectKey,
+  type SettingsTab,
+  type SharedDraft,
+  type VenueDraft,
+  type VenueNumericKey,
+} from '@/lib/settings-draft'
+import {
+  defaultCategoryOptions,
+  shortTickPolicyOptions,
+  sportsPolicyOptions,
+  stopLossFloorViolations,
+  validate,
+} from '@/lib/settings-validation'
 import { bumpSettingsRevision } from '@/lib/settings-revision'
 import { cn } from '@/lib/utils'
 import { useToast } from '@/components/toast'
@@ -37,244 +55,6 @@ import { Switch } from '@/components/ui/switch'
 import { TabBar, type TabItem } from '@/components/ui/tab-bar'
 import { PageHeader } from '@/components/page-header'
 import { ModeBadge, VenueChip } from '@/components/status-badges'
-
-const numericKeys = ['min_price', 'max_price', 'max_days', 'min_liquidity', 'order_size', 'max_position', 'max_exposure', 'max_event_exposure', 'scan_interval_seconds', 'slippage_bps', 'fee_bps', 'max_price_change_24h', 'entry_window_minutes', 'sports_entry_window_minutes', 'crypto_entry_window_seconds', 'stop_loss_ratio', 'max_price_drift_bps', 'crypto_min_confidence'] as const
-const selectKeys = ['default_category', 'sports_policy'] as const
-type NumericKey = typeof numericKeys[number]
-type SelectKey = typeof selectKeys[number]
-type SharedDraft = Record<NumericKey, string> & Record<SelectKey, string> & { stop_loss_enabled: boolean }
-
-const venueNumericKeys = ['min_liquidity', 'order_size', 'max_position', 'max_exposure', 'fee_bps'] as const
-type VenueNumericKey = typeof venueNumericKeys[number]
-type VenueDraft = Record<VenueNumericKey, string> & { enabled: boolean }
-
-interface Draft {
-  shared: SharedDraft
-  venues: Record<Venue, VenueDraft>
-}
-
-// Error keys are either a shared numeric key or `${venue}.${venueKey}` so each
-// tab only shows the errors that belong to it.
-type FieldErrors = Record<string, string | undefined>
-type SettingsTab = 'shared' | Venue
-
-const defaultCategoryOptions = [
-  { value: 'non_sports', label: '非体育（推荐）' },
-  { value: 'all', label: '全部分类' },
-  { value: 'politics', label: '政治' },
-  { value: 'crypto', label: '加密' },
-  { value: 'finance', label: '金融' },
-  { value: 'tech', label: '科技' },
-  { value: 'culture', label: '文化' },
-  { value: 'sports', label: '体育' },
-  { value: 'other', label: '其他' },
-]
-
-const sportsPolicyOptions = [
-  { value: 'exclude_games', label: '排除体育赛事盘口（推荐）' },
-  { value: 'exclude_all', label: '排除全部体育分类' },
-  { value: 'allow', label: '保留体育市场并标记风险' },
-]
-
-function toVenueDraft(venue: Venue, value?: VenueSettings): VenueDraft {
-  // 0 / missing means "inherit the global value", so it maps to an empty field
-  // whose placeholder shows the inherited number. A venue with no stored entry
-  // keeps its platform default (Predict.fun stays disabled until enabled here).
-  return {
-    enabled: value?.enabled ?? venueMeta(venue).enabledByDefault,
-    min_liquidity: value?.min_liquidity ? String(value.min_liquidity) : '',
-    order_size: value?.order_size ? String(value.order_size) : '',
-    max_position: value?.max_position ? String(value.max_position) : '',
-    max_exposure: value?.max_exposure ? String(value.max_exposure) : '',
-    fee_bps: value?.fee_bps ? String(value.fee_bps) : '',
-  }
-}
-
-function toDraft(settings: Settings): Draft {
-  return {
-    shared: {
-      min_price: String(settings.min_price),
-      max_price: String(settings.max_price),
-      max_days: String(settings.max_days),
-      min_liquidity: String(settings.min_liquidity),
-      order_size: String(settings.order_size),
-      max_position: String(settings.max_position),
-      max_exposure: String(settings.max_exposure),
-      max_event_exposure: String(settings.max_event_exposure ?? 0),
-      scan_interval_seconds: String(settings.scan_interval_seconds),
-      slippage_bps: String(settings.slippage_bps),
-      fee_bps: String(settings.fee_bps),
-      default_category: settings.default_category,
-      sports_policy: settings.sports_policy,
-      max_price_change_24h: String(settings.max_price_change_24h),
-      entry_window_minutes: String(settings.entry_window_minutes),
-      sports_entry_window_minutes: String(settings.sports_entry_window_minutes),
-      crypto_entry_window_seconds: String(settings.crypto_entry_window_seconds),
-      stop_loss_ratio: String(settings.stop_loss_ratio),
-      stop_loss_enabled: settings.stop_loss_enabled,
-      max_price_drift_bps: String(settings.max_price_drift_bps ?? 50),
-      crypto_min_confidence: String(settings.crypto_min_confidence ?? 0.5),
-    },
-    venues: {
-      polymarket: toVenueDraft('polymarket', settings.venues?.polymarket),
-      predictfun: toVenueDraft('predictfun', settings.venues?.predictfun),
-    },
-  }
-}
-
-function toShared(draft: SharedDraft) {
-  return {
-    min_price: Number(draft.min_price),
-    max_price: Number(draft.max_price),
-    max_days: Number(draft.max_days),
-    min_liquidity: Number(draft.min_liquidity),
-    order_size: Number(draft.order_size),
-    max_position: Number(draft.max_position),
-    max_exposure: Number(draft.max_exposure),
-    max_event_exposure: Number(draft.max_event_exposure),
-    scan_interval_seconds: Number(draft.scan_interval_seconds),
-    slippage_bps: Number(draft.slippage_bps),
-    fee_bps: Number(draft.fee_bps),
-    default_category: draft.default_category,
-    sports_policy: draft.sports_policy,
-    max_price_change_24h: Number(draft.max_price_change_24h),
-    entry_window_minutes: Number(draft.entry_window_minutes),
-    sports_entry_window_minutes: Number(draft.sports_entry_window_minutes),
-    crypto_entry_window_seconds: Number(draft.crypto_entry_window_seconds),
-    stop_loss_ratio: Number(draft.stop_loss_ratio),
-    stop_loss_enabled: draft.stop_loss_enabled,
-    max_price_drift_bps: Number(draft.max_price_drift_bps),
-    crypto_min_confidence: Number(draft.crypto_min_confidence),
-  }
-}
-
-/** Empty field = inherit (0), per the API contract. */
-function numberOrZero(value: string): number {
-  return value.trim() === '' ? 0 : Number(value)
-}
-
-/**
- * Builds the PUT body from the loaded object, never from a fresh literal: fields
- * the form does not render (new backend fields, sibling venue values) survive.
- */
-function toPayload(base: Settings, draft: Draft): Settings {
-  const venues = {} as Record<Venue, VenueSettings>
-  for (const venue of VENUES) {
-    const loaded = base.venues?.[venue]
-    const current = draft.venues[venue]
-    venues[venue] = {
-      ...(loaded ?? { enabled: venueMeta(venue).enabledByDefault, min_liquidity: 0, order_size: 0, max_position: 0, max_exposure: 0, fee_bps: 0 }),
-      enabled: current.enabled,
-      min_liquidity: numberOrZero(current.min_liquidity),
-      order_size: numberOrZero(current.order_size),
-      max_position: numberOrZero(current.max_position),
-      max_exposure: numberOrZero(current.max_exposure),
-      fee_bps: numberOrZero(current.fee_bps),
-    }
-  }
-  return { ...base, ...toShared(draft.shared), venues }
-}
-
-// Cross-field rules compare *effective* values (override or inherited) so an
-// inherited single-order size cannot silently exceed its venue caps.
-function validateShared(shared: SharedDraft): FieldErrors {
-  const errors: FieldErrors = {}
-  const settings = toShared(shared)
-  for (const key of numericKeys) {
-    if (!Number.isFinite(settings[key])) errors[key] = '请输入有效数字。'
-  }
-  if (settings.min_price <= 0) errors.min_price = '最低价格必须大于 0。'
-  if (settings.max_price >= 1) errors.max_price = '最高价格必须小于 1。'
-  if (settings.min_price > settings.max_price) {
-    errors.min_price = '最低价格不能高于最高价格。'
-    errors.max_price = '最高价格不能低于最低价格。'
-  }
-  if (!Number.isInteger(settings.max_days) || settings.max_days < 1 || settings.max_days > 3650) errors.max_days = '请输入 1–3650 之间的整数天数。'
-  if (settings.min_liquidity < 0) errors.min_liquidity = '最低流动性不能小于 0。'
-  if (settings.order_size <= 0) errors.order_size = '单笔金额必须大于 0。'
-  if (settings.max_position < settings.order_size) errors.max_position = '单市场持仓上限不能低于单笔金额。'
-  if (settings.max_exposure < settings.max_position) errors.max_exposure = '总敞口上限不能低于单市场持仓上限。'
-  if (settings.max_event_exposure < 0) errors.max_event_exposure = '单事件敞口上限不能小于 0（0 表示不限）。'
-  else if (settings.max_event_exposure > 0 && settings.max_event_exposure < settings.order_size) errors.max_event_exposure = '单事件敞口上限不能低于单笔金额（0 表示不限）。'
-  if (!Number.isInteger(settings.scan_interval_seconds) || settings.scan_interval_seconds < 10 || settings.scan_interval_seconds > 86400) errors.scan_interval_seconds = '请输入 10–86400 之间的整数秒数。'
-  if (settings.slippage_bps < 0 || settings.slippage_bps > 1000) errors.slippage_bps = '滑点范围为 0–1000 bps。'
-  if (settings.fee_bps < 0 || settings.fee_bps > 1000) errors.fee_bps = '费用范围为 0–1000 bps。'
-  if (!defaultCategoryOptions.some((option) => option.value === settings.default_category)) errors.default_category = '请选择有效的默认分类。'
-  if (!sportsPolicyOptions.some((option) => option.value === settings.sports_policy)) errors.sports_policy = '请选择有效的体育市场策略。'
-  if (settings.max_price_change_24h < 0 || settings.max_price_change_24h > 1) errors.max_price_change_24h = '请输入 0–1 之间的数值（0 表示不限制）。'
-  if (!Number.isInteger(settings.entry_window_minutes) || settings.entry_window_minutes < 0 || settings.entry_window_minutes > 1440) errors.entry_window_minutes = '请输入 0–1440 之间的整数分钟数。'
-  if (!Number.isInteger(settings.sports_entry_window_minutes) || settings.sports_entry_window_minutes < 0 || settings.sports_entry_window_minutes > 1440) errors.sports_entry_window_minutes = '请输入 0–1440 之间的整数分钟数。'
-  if (!Number.isInteger(settings.crypto_entry_window_seconds) || settings.crypto_entry_window_seconds < 0 || settings.crypto_entry_window_seconds > 86400) errors.crypto_entry_window_seconds = '请输入 0–86400 之间的整数秒数。'
-  if (settings.stop_loss_ratio <= 0 || settings.stop_loss_ratio >= 1) errors.stop_loss_ratio = '请输入 0–1 之间的小数，例如 0.70。'
-  if (settings.max_price_drift_bps < 0 || settings.max_price_drift_bps > 1000) errors.max_price_drift_bps = '请输入 0–1000 之间的数值。'
-  if (settings.crypto_min_confidence < 0 || settings.crypto_min_confidence > 1) errors.crypto_min_confidence = '请输入 0–1 之间的数值（0 表示不限制）。'
-  return errors
-}
-
-/** One venue whose effective order size could not produce a sellable position. */
-interface StopLossFloorViolation {
-  venue: Venue
-  label: string
-  currency: Currency
-  floor: number
-  orderSize: number
-}
-
-/**
- * Venues where the stop-loss would promise an exit the exchange refuses. A buy
- * is sized in money, but the exit is a limit order the venue floors by shares,
- * so a per-venue order size below that floor always lands under it (a share
- * costs less than one currency unit). The backend refuses to enable the
- * stop-loss in that state; the form mirrors it so the reason is visible before
- * the save round-trip.
- */
-function stopLossFloorViolations(draft: Draft): StopLossFloorViolation[] {
-  if (!draft.shared.stop_loss_enabled) return []
-  const shared = toShared(draft.shared)
-  const violations: StopLossFloorViolation[] = []
-  for (const venue of VENUES) {
-    const meta = venueMeta(venue)
-    if (!meta.minSellShares) continue
-    if (!draft.venues[venue].enabled) continue
-    const orderSize = numberOrZero(draft.venues[venue].order_size) || shared.order_size
-    if (orderSize + 1e-9 >= meta.minSellShares) continue
-    violations.push({ venue, label: meta.label, currency: meta.currency, floor: meta.minSellShares, orderSize })
-  }
-  return violations
-}
-
-function validate(draft: Draft): FieldErrors {
-  const errors = validateShared(draft.shared)
-  const shared = toShared(draft.shared)
-  for (const venue of VENUES) {
-    const current = draft.venues[venue]
-    const key = (field: VenueNumericKey) => `${venue}.${field}`
-    for (const field of venueNumericKeys) {
-      if (current[field].trim() !== '' && !Number.isFinite(Number(current[field]))) {
-        errors[key(field)] = '请输入有效数字；留空表示继承账户策略值。'
-      }
-    }
-    const orderSize = numberOrZero(current.order_size) || shared.order_size
-    const maxPosition = numberOrZero(current.max_position) || shared.max_position
-    const maxExposure = numberOrZero(current.max_exposure) || shared.max_exposure
-    const feeBps = numberOrZero(current.fee_bps)
-    if (current.order_size.trim() !== '' && orderSize <= 0) errors[key('order_size')] = '单笔金额必须大于 0。'
-    if (maxPosition < orderSize) errors[key('max_position')] = `单市场持仓上限不能低于单笔金额（当前生效 ${orderSize}）。`
-    if (maxExposure < maxPosition) errors[key('max_exposure')] = `总敞口上限不能低于单市场持仓上限（当前生效 ${maxPosition}）。`
-    if ((current.fee_bps.trim() !== '' && (feeBps < 0 || feeBps > 1000)) || feeBps > 1000) errors[key('fee_bps')] = '费用范围为 0–1000 bps（留空表示继承账户策略值）。'
-    if (current.min_liquidity.trim() !== '' && numberOrZero(current.min_liquidity) < 0) errors[key('min_liquidity')] = '最低流动性不能小于 0。'
-  }
-  // The stop-loss sells a whole position as a limit order, and every venue floors
-  // such an order by shares. An order size in money below that floor buys a
-  // position the bot can never exit, so the backend refuses to enable the
-  // stop-loss then; mirror the rule here so the reason lands on the field.
-  for (const violation of stopLossFloorViolations(draft)) {
-    const message = `开启自动止损需要${violation.label}单笔金额不低于 ${violation.floor} ${violation.currency}（${violation.label} 卖单最小 ${violation.floor} 份，单笔金额更低就买不到能卖出的份额）。`
-    if (draft.venues[violation.venue].order_size.trim() !== '') errors[`${violation.venue}.order_size`] = message
-    else errors.order_size = message
-  }
-  return errors
-}
 
 function NumberField({ id, label, description, value, unit, error, min, max, step = 'any', placeholder, onChange }: {
   id: string
@@ -837,9 +617,10 @@ export function SettingsView() {
                   <NumberField id="max_days" label="最长到期时间" description="筛选 1–3650 天内到期的市场。" value={draft.shared.max_days} unit="天" min={1} max={3650} step="1" error={errors.max_days} onChange={(value) => update('max_days', value)} />
                   <NumberField id="min_liquidity" label="最低流动性" description="低于该值的市场不会进入雷达；单位随各场所的计价币（USDC / USDT）。" value={draft.shared.min_liquidity} unit="场所币" min={0} error={errors.min_liquidity} onChange={(value) => update('min_liquidity', value)} />
                 </div>
-                <div className="mt-6 grid gap-x-5 gap-y-6 sm:grid-cols-2 xl:grid-cols-3">
+                <div className="mt-6 grid gap-x-5 gap-y-6 sm:grid-cols-2 xl:grid-cols-4">
                   <SelectField id="default_category" label="雷达默认分类" description="机会雷达打开时默认选中的分类；只影响展示，不改变自动交易策略。" value={draft.shared.default_category} options={defaultCategoryOptions} error={errors.default_category} onChange={(value) => update('default_category', value)} />
                   <SelectField id="sports_policy" label="体育市场策略" description="体育赛事盘口可能包含加时、延长赛或点球决胜，临场波动大。默认排除有开赛时间的赛事盘口，保留赛季冠军等长期体育预测。" value={draft.shared.sports_policy} options={sportsPolicyOptions} error={errors.sports_policy} onChange={(value) => update('sports_policy', value)} />
+                  <SelectField id="short_tick_policy" label="短周期涨跌盘策略" description="5m/15m/1h 的价格打印涨跌盘（Up or Down）存在严重高频做市逆向选择与手续费损耗，历史回测为主要亏损源。默认排除日内短周期盘口，保留事件型与日线盘口。" value={draft.shared.short_tick_policy} options={shortTickPolicyOptions} error={errors.short_tick_policy} onChange={(value) => update('short_tick_policy', value)} />
                   <NumberField id="max_price_change_24h" label="24 小时价格波动上限" description="概率变动（0–1）的绝对值超过该值时跳过该市场；0 表示不限制。" value={draft.shared.max_price_change_24h} unit="0–1" min={0} max={1} error={errors.max_price_change_24h} onChange={(value) => update('max_price_change_24h', value)} />
                 </div>
                 {draft.shared.default_category === 'sports' && draft.shared.sports_policy !== 'allow' && (
@@ -857,6 +638,10 @@ export function SettingsView() {
                   <NumberField id="max_position" label="单市场持仓上限（默认）" description="不得低于单笔金额。" value={draft.shared.max_position} unit="场所币" min={0} error={errors.max_position} onChange={(value) => update('max_position', value)} />
                   <NumberField id="max_exposure" label="总敞口上限（默认）" description="单个场所全部未平仓头寸的风险预算上限；不得低于单市场持仓上限。绝不跨场所合并。" value={draft.shared.max_exposure} unit="场所币" min={0} error={errors.max_exposure} onChange={(value) => update('max_exposure', value)} />
                   <NumberField id="max_event_exposure" label="单事件敞口上限（默认）" description="同一事件下全部市场的合计成本上限。一场选举或一场比赛的所有盘口共用同一个结果，逐个买入等于同一注押很多次；0 表示不限。" value={draft.shared.max_event_exposure} unit="场所币" min={0} error={errors.max_event_exposure} onChange={(value) => update('max_event_exposure', value)} />
+                </div>
+                <div className="mt-6 grid gap-x-5 gap-y-6 sm:grid-cols-2">
+                  <NumberField id="max_consecutive_losses" label="连续亏损熔断阈值" description="最近连续多少笔已结算头寸为亏损时自动暂停自动开仓（平局退款不计入）；默认 3 笔，0 表示不开启。" value={draft.shared.max_consecutive_losses} unit="笔" min={0} max={100} step="1" error={errors.max_consecutive_losses} onChange={(value) => update('max_consecutive_losses', value)} />
+                  <NumberField id="max_daily_loss" label="24 小时亏损熔断上限" description="过去 24 小时累计已实现净亏损达到此金额时自动暂停自动开仓，保护账户本金；0 表示不开启。" value={draft.shared.max_daily_loss} unit="场所币" min={0} error={errors.max_daily_loss} onChange={(value) => update('max_daily_loss', value)} />
                 </div>
               </SettingsSection>
 
@@ -900,14 +685,16 @@ export function SettingsView() {
                 </div>
               </SettingsSection>
 
-              <SettingsSection icon={Activity} title="实盘入场保护" description="在实盘订单签名前增加两道额外检查：一是实时读取盘口限价，拒绝价格漂移过大的订单；二是对加密分类市场设置最低置信度，防止在胜率不足的方向性盘口自动入场。模拟账户不受影响。">
-                <div className="grid gap-x-5 gap-y-6 sm:grid-cols-2">
-                  <NumberField id="max_price_drift_bps" label="实时限价漂移上限" description="下单前读取真实盘口限价；若限价较上次扫描参考价偏高超过此值则拒绝下单。0 表示不限制漂移（仍检查绝对最高价）。默认 50 bps。" value={draft.shared.max_price_drift_bps} unit="bps" min={0} max={1000} step="1" error={errors.max_price_drift_bps} onChange={(value) => update('max_price_drift_bps', value)} />
-                  <NumberField id="crypto_min_confidence" label="加密市场最低置信度" description="加密分类市场的参考价必须高于此值才允许自动入场，独立于全局最低价。默认 0.50；防止在胜率低于 50% 的方向性盘口（如 5 分钟 Up/Down）自动买入。0 表示不限制。" value={draft.shared.crypto_min_confidence} unit="" min={0} max={1} step="0.01" error={errors.crypto_min_confidence} onChange={(value) => update('crypto_min_confidence', value)} />
+              <SettingsSection icon={Activity} title="盘口滑点与净收益守卫" description="实盘与模拟盘共用同一套真实订单簿准入检查：下单前实时遍历卖盘深度、买一价与该市场真实费率，拦截向上漂移、空心宽价差以及被滑点和手续费侵蚀后的微利/负期望交易。">
+                <div className="grid gap-x-5 gap-y-6 sm:grid-cols-2 xl:grid-cols-4">
+                  <NumberField id="max_price_drift_bps" label="实时限价漂移上限" description="下单前读取真实盘口限价；若限价较扫描参考价偏高超过此值则拒单，并同步收紧实盘限价上限。默认 50 bps，0 表示不限漂移。" value={draft.shared.max_price_drift_bps} unit="bps" min={0} max={1000} step="1" error={errors.max_price_drift_bps} onChange={(value) => update('max_price_drift_bps', value)} />
+                  <NumberField id="min_net_yield_bps" label="最低净收益率门槛" description="扣除真实盘口滑点与 taker 手续费后的预期净收益率低于此值则拒单（即使设为 0 也会强制拦截净利 ≤ 0 的负期望单）。默认 50 bps。" value={draft.shared.min_net_yield_bps} unit="bps" min={0} max={5000} step="1" error={errors.min_net_yield_bps} onChange={(value) => update('min_net_yield_bps', value)} />
+                  <NumberField id="max_spread_bps" label="盘口买卖价差上限" description="当 (卖一 − 买一) / 卖一 超过此值或买盘为空时拒绝开仓，防止进入一旦反转无法退出的空心盘口。默认 300 bps，0 表示不限。" value={draft.shared.max_spread_bps} unit="bps" min={0} max={5000} step="1" error={errors.max_spread_bps} onChange={(value) => update('max_spread_bps', value)} />
+                  <NumberField id="crypto_min_confidence" label="加密/短周期最低置信度" description="加密分类及日内短周期市场的参考价与实时成交价均须不低于此值，独立于全局最低价。默认 0.50，0 表示不限制。" value={draft.shared.crypto_min_confidence} unit="0–1" min={0} max={1} step="0.01" error={errors.crypto_min_confidence} onChange={(value) => update('crypto_min_confidence', value)} />
                 </div>
               </SettingsSection>
 
-              <SettingsSection icon={TimerReset} title="扫描与模拟成交" description="扫描间隔控制后台引擎的全局节奏（所有账户共用）；滑点与费用属于当前账户，实盘成交价以各场所订单簿为准。">
+              <SettingsSection icon={TimerReset} title="扫描与候选排序估算" description="扫描间隔控制后台引擎的全局节奏（所有账户共用）。模拟账户在已注册场所执行器时与实盘一样读取真实订单簿深度与真实手续费撮合；下方 Paper 滑点与费用仅用于自动交易候选预排序及无执行器时的兜底估算。">
                 <div className="grid gap-x-5 gap-y-6 sm:grid-cols-2 xl:grid-cols-3">
                   <NumberField id="scan_interval_seconds" label="扫描间隔（全局）" description="所有账户共用同一后台扫描节奏，允许 10–86400 秒，需为整数。" value={draft.shared.scan_interval_seconds} unit="秒" min={10} max={86400} step="1" error={errors.scan_interval_seconds} onChange={(value) => update('scan_interval_seconds', value)} />
                   <NumberField id="slippage_bps" label="Paper 滑点" description="0–1000 bps；仅影响模拟成交。" value={draft.shared.slippage_bps} unit="bps" min={0} max={1000} error={errors.slippage_bps} onChange={(value) => update('slippage_bps', value)} />

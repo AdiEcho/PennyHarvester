@@ -114,9 +114,13 @@ func IsProtocolV2(version string) bool {
 
 // Quote is a pre-trade estimate for a buy. AvailableNotional is how much the
 // venue's book can absorb at LimitPrice; FullyFilled reports whether the
-// requested size fits inside it.
+// requested size fits inside it. BestBid and SpreadBPS expose the bid side of
+// the same orderbook snapshot so callers can reject hollow books with wide
+// bid-ask spreads before entering.
 type Quote struct {
+	BestBid           float64
 	BestAsk           float64
+	SpreadBPS         float64
 	LimitPrice        float64
 	FillPrice         float64
 	Shares            float64
@@ -125,6 +129,30 @@ type Quote struct {
 	FeeRate           float64
 	AvailableNotional float64
 	FullyFilled       bool
+}
+
+// SellQuote is a read-only executable estimate for selling shares into the
+// venue's live bid book. Both paper stop-loss execution and live anti-whipsaw
+// checks use it so exits reflect actual resting bid liquidity rather than an
+// indicative mid price.
+type SellQuote struct {
+	BestBid         float64
+	BestAsk         float64
+	LimitPrice      float64
+	FillPrice       float64
+	Shares          float64
+	AvailableShares float64
+	GrossProceeds   float64
+	Fee             float64
+	FeeRate         float64
+	NetProceeds     float64
+	FullyFilled     bool
+}
+
+// SellQuoter is an optional extension of Executor for venues that can quote the
+// bid book without signing an order.
+type SellQuoter interface {
+	QuoteSell(ctx context.Context, tokenID, conditionID string, shares float64) (SellQuote, error)
 }
 
 // Capabilities is the per-venue fact sheet the API and UI render. It is

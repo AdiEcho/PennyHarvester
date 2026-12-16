@@ -562,6 +562,13 @@ func (e *Executor) Buy(ctx context.Context, tokenID, conditionID string, amount,
 	if !ok {
 		return venue.Fill{}, fmt.Errorf("Predict.fun 订单簿没有可用卖盘，无法买入 %s", meta.Question)
 	}
+	available := 0.0
+	for _, level := range translated.Asks {
+		available += level.Price * level.Size
+	}
+	if available+1e-9 < amount {
+		return venue.Fill{}, fmt.Errorf("Predict.fun 盘口深度不足，需要 %.4f USDT，可用 %.4f USDT", amount, available)
+	}
 	limit, err := buyLimit(takerPrice, maxPrice, meta.Tick, defaultSlippageBPS)
 	if err != nil {
 		return venue.Fill{}, err
@@ -569,6 +576,10 @@ func (e *Executor) Buy(ctx context.Context, tokenID, conditionID string, amount,
 	shares := math.Floor(amount/limit/shareStep) * shareStep
 	if shares <= 0 {
 		return venue.Fill{}, fmt.Errorf("按限价 %.4f 计算的可买份额为 0，请提高买入金额", limit)
+	}
+	worstFee := e.feeFor(meta, limit, shares)
+	if shares <= amount+worstFee+1e-9 {
+		return venue.Fill{}, fmt.Errorf("Predict.fun 按限价 %.4f 与手续费 %.4f 计算预期净收益不大于 0，拒绝签名", limit, worstFee)
 	}
 	tokenValue, err := tokenBigInt(tokenID)
 	if err != nil {
@@ -1067,6 +1078,11 @@ func (e *Executor) Quote(ctx context.Context, tokenID, conditionID string, amoun
 		return venue.Quote{}, fmt.Errorf("Predict.fun 订单簿没有可用卖盘")
 	}
 	bestAsk := translated.Asks[0].Price
+	bestBid, _ := translated.BestBid()
+	spreadBPS := 0.0
+	if bestBid > 0 && bestAsk >= bestBid {
+		spreadBPS = math.Round((bestAsk-bestBid)*10000*100) / 100
+	}
 	available := 0.0
 	for _, level := range translated.Asks {
 		available += level.Price * level.Size
@@ -1106,7 +1122,9 @@ func (e *Executor) Quote(ctx context.Context, tokenID, conditionID string, amoun
 		return venue.Quote{}, fmt.Errorf("盘口深度不足，无法覆盖 %.6f 份", shares)
 	}
 	return venue.Quote{
+		BestBid:           bestBid,
 		BestAsk:           bestAsk,
+		SpreadBPS:         spreadBPS,
 		LimitPrice:        limitPrice,
 		FillPrice:         math.Round(notional/shares*1e6) / 1e6,
 		Shares:            shares,
@@ -1115,6 +1133,78 @@ func (e *Executor) Quote(ctx context.Context, tokenID, conditionID string, amoun
 		FeeRate:           meta.FeeRateBps / 10000,
 		AvailableNotional: available,
 		FullyFilled:       available+1e-9 >= amount,
+	}, nil
+}
+
+// QuoteSell walks the translated bid book to estimate a market sell, including
+// the taker fee deducted from proceeds.
+func (e *Executor) QuoteSell(ctx context.Context, tokenID, conditionID string, shares float64) (venue.SellQuote, error) {
+	if e == nil || e.client == nil || e.provider == nil {
+		return venue.SellQuote{}, fmt.Errorf("Predict.fun 实盘未配置")
+	}
+	if strings.TrimSpace(tokenID) == "" || strings.TrimSpace(conditionID) == "" {
+		return venue.SellQuote{}, fmt.Errorf("token 与 condition 必须有效")
+	}
+	if shares <= 0 || math.IsNaN(shares) || math.IsInf(shares, 0) {
+		return venue.SellQuote{}, fmt.Errorf("卖出份额必须为有限正数")
+	}
+	meta, err := e.provider.marketMeta(ctx, tokenID, conditionID)
+	if err != nil {
+		return venue.SellQuote{}, err
+	}
+	if !meta.FeeRateKnown {
+		return venue.SellQuote{}, fmt.Errorf("Predict.fun 市场 %s 缺少 feeRateBps，无法报价", meta.MarketID)
+	}
+	outcome, err := e.outcomeFor(meta, tokenID)
+	if err != nil {
+		return venue.SellQuote{}, err
+	}
+	translated, err := e.book(ctx, meta, outcome)
+	if err != nil {
+		return venue.SellQuote{}, err
+	}
+	if len(translated.Bids) == 0 {
+		return venue.SellQuote{}, fmt.Errorf("Predict.fun 订单簿没有可用买盘")
+	}
+	bestBid := translated.Bids[0].Price
+	bestAsk, _ := translated.BestAsk()
+	availableShares := 0.0
+	for _, level := range translated.Bids {
+		availableShares += level.Size
+	}
+	target := math.Min(shares, availableShares)
+	unfilled := target
+	gross, fee := 0.0, 0.0
+	worstBid := bestBid
+	for _, level := range translated.Bids {
+		take := math.Min(unfilled, level.Size)
+		if take <= 0 {
+			break
+		}
+		worstBid = level.Price
+		gross += take * level.Price
+		fee += e.feeFor(meta, level.Price, take)
+		unfilled -= take
+	}
+	covered := target - unfilled
+	if covered <= 0 {
+		return venue.SellQuote{}, fmt.Errorf("Predict.fun 盘口买盘深度不足")
+	}
+	if meta.Tick > 0 {
+		worstBid = quantizeDown(worstBid, meta.Tick)
+	}
+	return venue.SellQuote{
+		BestBid:         bestBid,
+		BestAsk:         bestAsk,
+		LimitPrice:      worstBid,
+		FillPrice:       math.Round((gross/covered)*1e6) / 1e6,
+		Shares:          covered,
+		AvailableShares: availableShares,
+		GrossProceeds:   gross,
+		Fee:             fee,
+		FeeRate:         meta.FeeRateBps / 10000,
+		NetProceeds:     math.Max(gross-fee, 0),
+		FullyFilled:     availableShares+1e-9 >= shares,
 	}, nil
 }
 

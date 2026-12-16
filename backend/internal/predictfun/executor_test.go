@@ -667,3 +667,33 @@ func TestApprovalFromKeepsRedemptionReadinessExplicit(t *testing.T) {
 		t.Fatalf("redemption readiness = %+v", approval.RedemptionReady)
 	}
 }
+
+func TestQuoteSellAndBuyDepthGuard(t *testing.T) {
+	exchange := newFakeExchange()
+	executor, signatures := newTestExecutor(t, exchange, "42")
+
+	quote, err := executor.Quote(context.Background(), "111", "0xcond42", 10)
+	if err != nil {
+		t.Fatalf("Quote: %v", err)
+	}
+	if quote.BestBid != 0.48 || quote.BestAsk != 0.50 || math.Abs(quote.SpreadBPS-200) > 1e-6 {
+		t.Fatalf("expected bid=0.48 ask=0.50 spread=200bps, got %+v", quote)
+	}
+
+	sellQuote, err := executor.QuoteSell(context.Background(), "111", "0xcond42", 25)
+	if err != nil {
+		t.Fatalf("QuoteSell: %v", err)
+	}
+	if !sellQuote.FullyFilled || sellQuote.BestBid != 0.48 || sellQuote.BestAsk != 0.50 || math.Abs(sellQuote.GrossProceeds-12) > 1e-6 || sellQuote.Fee <= 0 {
+		t.Fatalf("unexpected sellQuote: %+v", sellQuote)
+	}
+
+	// Book only holds 100 shares at 0.50 = 50 USDT; a 100 USDT buy must be
+	// refused before signing instead of posting an uncovered 5-minute GTD order.
+	if _, err := executor.Buy(context.Background(), "111", "0xcond42", 100, 0.55, nil); err == nil || !strings.Contains(err.Error(), "盘口深度不足") {
+		t.Fatalf("expected thin book refusal, got %v", err)
+	}
+	if *signatures != 0 {
+		t.Fatalf("thin book buy must not sign: %d signatures", *signatures)
+	}
+}

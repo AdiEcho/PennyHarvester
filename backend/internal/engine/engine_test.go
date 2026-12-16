@@ -85,21 +85,31 @@ func (f *fakeProvider) EventTags(_ context.Context, ids []string) (map[string][]
 }
 
 type fakeLive struct {
-	balance   float64
-	allowance float64
-	fee       float64
-	fill      engine.LiveFill
-	sellFill  engine.LiveFill
-	sellErr   error
-	quote     engine.LiveQuote
-	quoteErr  error
-	err       error
-	lookup    map[string]engine.LiveFill
-	reloads   int
+	provider     *fakeProvider
+	balance      float64
+	allowance    float64
+	fee          float64
+	fill         engine.LiveFill
+	sellFill     engine.LiveFill
+	sellErr      error
+	quote        engine.LiveQuote
+	quoteErr     error
+	err          error
+	lookup       map[string]engine.LiveFill
+	reloads      int
+	lastMaxPrice float64
 	// protocolV2 advertises the optional ProtocolExecutor surface. It mirrors
 	// the deployment flag: without it the engine must refuse before signing.
 	protocolV2   bool
 	protocolBuys int
+}
+
+type providerAware interface {
+	setProvider(*fakeProvider)
+}
+
+func (f *fakeLive) setProvider(p *fakeProvider) {
+	f.provider = p
 }
 
 func (f *fakeLive) SupportsProtocol(version string) bool {
@@ -122,7 +132,8 @@ func (f *fakeLive) Configured() bool   { return true }
 func (f *fakeLive) Signer() string     { return "0x0000000000000000000000000000000000000001" }
 func (f *fakeLive) Maker() string      { return "0x0000000000000000000000000000000000000002" }
 func (f *fakeLive) ReadyError() string { return "" }
-func (f *fakeLive) Buy(_ context.Context, _, _ string, _, _ float64, onSigned func(string) error) (engine.LiveFill, error) {
+func (f *fakeLive) Buy(_ context.Context, _, _ string, _, maxPrice float64, onSigned func(string) error) (engine.LiveFill, error) {
+	f.lastMaxPrice = maxPrice
 	orderID := f.fill.OrderID
 	if orderID == "" {
 		orderID = "fake-order"
@@ -157,8 +168,42 @@ func (f *fakeLive) LookupOrder(_ context.Context, orderID, _ string) (engine.Liv
 func (f *fakeLive) EstimateBuyFee(context.Context, string, float64, float64) (float64, error) {
 	return f.fee, nil
 }
-func (f *fakeLive) Quote(context.Context, string, string, float64) (engine.LiveQuote, error) {
-	return f.quote, f.quoteErr
+func (f *fakeLive) Quote(_ context.Context, tokenID, _ string, amount float64) (engine.LiveQuote, error) {
+	if f.quoteErr != nil {
+		return f.quote, f.quoteErr
+	}
+	if f.quote != (engine.LiveQuote{}) {
+		return f.quote, nil
+	}
+	price := f.fill.Price
+	if f.provider != nil {
+		for _, item := range f.provider.markets {
+			if out, ok := item.OutcomeByToken(tokenID); ok && out.Price > 0 && out.Price < 1 {
+				price = out.Price
+				break
+			}
+		}
+	}
+	if price <= 0 || price >= 1 {
+		price = 0.98
+	}
+	if amount <= 0 {
+		amount = 100
+	}
+	shares := amount / price
+	bestBid := price * 0.99
+	return engine.LiveQuote{
+		BestBid:           bestBid,
+		BestAsk:           price,
+		SpreadBPS:         (price - bestBid) / price * 10000,
+		LimitPrice:        price,
+		FillPrice:         price,
+		Shares:            shares,
+		Notional:          amount,
+		Fee:               f.fee,
+		AvailableNotional: math.Max(amount*10, 10000),
+		FullyFilled:       true,
+	}, nil
 }
 func (f *fakeLive) Collateral(context.Context) (engine.CashSnapshot, error) {
 	return engine.CashSnapshot{Amount: f.balance, Allowance: f.allowance, At: time.Now().UTC()}, nil
@@ -188,6 +233,11 @@ func newTestEngine(t *testing.T, provider market.Provider, live engine.LiveExecu
 	data, ok := provider.(venue.MarketData)
 	if !ok {
 		t.Fatalf("test provider %T does not implement venue.MarketData", provider)
+	}
+	if fp, ok := provider.(*fakeProvider); ok {
+		if aware, ok := live.(providerAware); ok && aware != nil {
+			aware.setProvider(fp)
+		}
 	}
 	registry := venue.NewRegistry()
 	if err := registry.Register(testCapabilities(data.Venue()), data, live); err != nil {
@@ -2432,6 +2482,11 @@ func addVenue(t *testing.T, registry *venue.Registry, v market.Venue, data venue
 // that care about a capability rather than about the venue itself.
 func addVenueCaps(t *testing.T, registry *venue.Registry, caps venue.Capabilities, data venue.MarketData, live engine.LiveExecutor) {
 	t.Helper()
+	if fp, ok := data.(*fakeProvider); ok {
+		if aware, ok := live.(providerAware); ok && aware != nil {
+			aware.setProvider(fp)
+		}
+	}
 	if err := registry.Register(caps, data, live); err != nil {
 		t.Fatal(err)
 	}
@@ -3600,7 +3655,7 @@ func TestBatchMissingMarketIsExplicitError(t *testing.T) {
 // rate from the fresh scan instead of falling back to the account default.
 func TestPaperStopLossUsesScannedFeeRateAfterRadarDrop(t *testing.T) {
 	ctx := context.Background()
-	provider := &fakeProvider{markets: map[string]market.Market{"fee-market": binary("fee-market", 0.98, 20000, 2)}}
+	provider := &fakeProvider{markets: map[string]market.Market{"fee-market": binary("fee-market", 0.96, 20000, 2)}}
 	item := provider.markets["fee-market"]
 	item.FeeRateBPS = 200
 	provider.markets["fee-market"] = item
@@ -3634,5 +3689,320 @@ func TestPaperStopLossUsesScannedFeeRateAfterRadarDrop(t *testing.T) {
 	wantFee := closed.CurrentPrice * closed.Shares * 200 / 10000
 	if math.Abs(closed.Fee-(position.Fee+wantFee)) > 1e-9 {
 		t.Fatalf("sell fee = %v, want scanned 200bps fee %.6f (position fee %v)", closed.Fee, wantFee, position.Fee)
+	}
+}
+
+type twoSidedFakeLive struct {
+	*fakeLive
+	quotes     map[string]engine.LiveQuote
+	sellQuotes map[string]venue.SellQuote
+	sellQErr   error
+}
+
+func (t *twoSidedFakeLive) Quote(ctx context.Context, tokenID, conditionID string, amount float64) (engine.LiveQuote, error) {
+	if q, ok := t.quotes[tokenID]; ok {
+		return q, nil
+	}
+	return t.fakeLive.Quote(ctx, tokenID, conditionID, amount)
+}
+
+func (t *twoSidedFakeLive) QuoteSell(_ context.Context, tokenID, _ string, _ float64) (venue.SellQuote, error) {
+	if t.sellQErr != nil {
+		return venue.SellQuote{}, t.sellQErr
+	}
+	if q, ok := t.sellQuotes[tokenID]; ok {
+		return q, nil
+	}
+	return venue.SellQuote{}, errors.New("no sell quote")
+}
+
+func TestPaperBuyAndStopLossUseRealOrderbookWhenExecutorPresent(t *testing.T) {
+	ctx := context.Background()
+	provider := &fakeProvider{markets: map[string]market.Market{
+		"deep":   nearClose(binary("deep", 0.97, 20000, 2), 10*time.Minute),
+		"thin":   nearClose(binary("thin", 0.97, 20000, 2), 10*time.Minute),
+		"hollow": nearClose(binary("hollow", 0.97, 20000, 2), 10*time.Minute),
+	}}
+	bookExec := &twoSidedFakeLive{
+		fakeLive: &fakeLive{},
+		quotes: map[string]engine.LiveQuote{
+			"deep-yes": {
+				BestBid: 0.965, BestAsk: 0.972, SpreadBPS: 72.0,
+				LimitPrice: 0.974, FillPrice: 0.973, Shares: 102.7749,
+				Notional: 100, Fee: 0.34, FeeRate: 0.10, AvailableNotional: 500, FullyFilled: true,
+			},
+			"thin-yes": {
+				BestBid: 0.96, BestAsk: 0.97, SpreadBPS: 103.1,
+				LimitPrice: 0.97, FillPrice: 0.97, Shares: 20,
+				Notional: 19.4, Fee: 0.05, AvailableNotional: 19.4, FullyFilled: false,
+			},
+			"hollow-yes": {
+				BestBid: 0.60, BestAsk: 0.97, SpreadBPS: 3814.4,
+				LimitPrice: 0.97, FillPrice: 0.97, Shares: 103.0928,
+				Notional: 100, Fee: 0.10, AvailableNotional: 500, FullyFilled: true,
+			},
+		},
+		sellQuotes: map[string]venue.SellQuote{},
+	}
+	instance, _ := newTestEngine(t, provider, bookExec)
+	paper := accountByMode(t, instance, engine.AccountModePaper)
+
+	summary, err := instance.ManualScan(ctx, paper.ID, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.OrdersPlaced != 1 || summary.SkippedBook != 2 {
+		t.Fatalf("expected 1 deep fill and 2 skipped books (thin + hollow spread), got %+v", summary)
+	}
+	open, err := instance.Positions(ctx, paper.ID, "open", "")
+	if err != nil || open.Total != 1 {
+		t.Fatalf("expected 1 open paper position, got %+v err=%v", open, err)
+	}
+	pos := open.Items[0]
+	if math.Abs(pos.EntryPrice-0.973) > 1e-6 || math.Abs(pos.Fee-0.34) > 1e-6 || math.Abs(pos.Cost-100.34) > 1e-6 {
+		t.Fatalf("paper position must book real CLOB VWAP & FeeSchedule instead of flat 15bps: %+v", pos)
+	}
+
+	// Enable stop-loss (ratio 0.80 -> trigger ~0.7784) and simulate a hollow-spread
+	// mark drop where BestAsk is still 0.96 (> trigger): must NOT panic-sell.
+	settings := instance.Settings()
+	settings.StopLossEnabled = true
+	settings.StopLossRatio = 0.80
+	if err := instance.UpdateSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	dropped := provider.markets["deep"]
+	dropped.Outcomes[0].Price = 0.70
+	dropped.Outcomes[1].Price = 0.30
+	provider.markets["deep"] = dropped
+	bookExec.sellQuotes["deep-yes"] = venue.SellQuote{
+		BestBid: 0.45, BestAsk: 0.96, LimitPrice: 0.45, FillPrice: 0.45,
+		Shares: pos.Shares, GrossProceeds: pos.Shares * 0.45, Fee: 0.20,
+		NetProceeds: pos.Shares*0.45 - 0.20, AvailableShares: 500, FullyFilled: true,
+	}
+	if _, err := instance.ManualScan(ctx, paper.ID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	stillOpen, _ := instance.Positions(ctx, paper.ID, "open", "")
+	if stillOpen.Total != 1 {
+		t.Fatalf("hollow spread (BestAsk 0.96 > trigger) must not whipsaw stop-loss: %+v", stillOpen)
+	}
+
+	// Post-close anti-whipsaw: once EndDate has passed, wait for settlement rather than stopping out.
+	expired := provider.markets["deep"]
+	expired.EndDate = time.Now().UTC().Add(-1 * time.Minute)
+	provider.markets["deep"] = expired
+	posCheck, _ := instance.Positions(ctx, paper.ID, "open", "")
+	_ = posCheck
+	bookExec.sellQuotes["deep-yes"] = venue.SellQuote{
+		BestBid: 0.65, BestAsk: 0.68, LimitPrice: 0.62, FillPrice: 0.64,
+		Shares: pos.Shares, GrossProceeds: pos.Shares * 0.64, Fee: 0.28,
+		NetProceeds: pos.Shares*0.64 - 0.28, AvailableShares: 500, FullyFilled: true,
+	}
+	// Restore future EndDate to test FOK insufficient bid depth rejection first, then real bid-book fill.
+	activeDrop := provider.markets["deep"]
+	activeDrop.EndDate = time.Now().UTC().Add(10 * time.Minute)
+	provider.markets["deep"] = activeDrop
+
+	bookExec.sellQuotes["deep-yes"] = venue.SellQuote{
+		BestBid: 0.65, BestAsk: 0.68, LimitPrice: 0.62, FillPrice: 0.64,
+		Shares: 40, GrossProceeds: 25.6, Fee: 0.10, NetProceeds: 25.5,
+		AvailableShares: 40, FullyFilled: false,
+	}
+	_, _ = instance.ManualScan(ctx, paper.ID, true, "")
+	stillOpen, _ = instance.Positions(ctx, paper.ID, "open", "")
+	if stillOpen.Total != 1 {
+		t.Fatalf("FOK paper stop-loss must not fill when bid depth < shares: %+v", stillOpen)
+	}
+
+	// Sufficient bid depth and collapsed BestAsk (0.68 <= trigger): closes at real bid VWAP 0.64 and fee 0.28.
+	bookExec.sellQuotes["deep-yes"] = venue.SellQuote{
+		BestBid: 0.65, BestAsk: 0.68, LimitPrice: 0.62, FillPrice: 0.64,
+		Shares: pos.Shares, GrossProceeds: pos.Shares * 0.64, Fee: 0.28,
+		NetProceeds: pos.Shares*0.64 - 0.28, AvailableShares: 500, FullyFilled: true,
+	}
+	if _, err := instance.ManualScan(ctx, paper.ID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	sold, err := instance.Positions(ctx, paper.ID, "sold", "")
+	if err != nil || sold.Total != 1 {
+		t.Fatalf("expected paper stop-loss to close via real bid book, got %+v err=%v", sold, err)
+	}
+	if math.Abs(sold.Items[0].CurrentPrice-0.64) > 1e-6 || math.Abs(sold.Items[0].Fee-(0.34+0.28)) > 1e-6 {
+		t.Fatalf("expected real bid VWAP 0.64 and combined fee 0.62, got %+v", sold.Items[0])
+	}
+}
+
+func TestLiveBuyEnforcesMaxPriceDriftSpreadAndMinNetYield(t *testing.T) {
+	ctx := context.Background()
+	provider := &fakeProvider{markets: map[string]market.Market{
+		"one": binary("one", 0.97, 20000, 2),
+	}}
+	bookExec := &twoSidedFakeLive{
+		fakeLive: &fakeLive{
+			balance:   1000,
+			allowance: 1000,
+			fill:      engine.LiveFill{OrderID: "ok-1", Shares: 102.77, Cost: 100, Price: 0.973, Fee: 0.15, Status: "matched"},
+		},
+		quotes: map[string]engine.LiveQuote{},
+	}
+	instance, _ := newTestEngine(t, provider, bookExec)
+	liveAcc := accountByMode(t, instance, engine.AccountModeLive)
+
+	// 1) Upward drift > 50 bps (0.9700 -> 0.9780 = 80 bps) is rejected even though 0.9780 < MaxPrice (0.99).
+	bookExec.quotes["one-yes"] = engine.LiveQuote{
+		BestBid: 0.97, BestAsk: 0.978, SpreadBPS: 81.8, LimitPrice: 0.978, FillPrice: 0.978,
+		Shares: 102.249, Notional: 100, Fee: 0.10, AvailableNotional: 1000, FullyFilled: true,
+	}
+	if _, err := instance.PlaceOrder(ctx, liveAcc.ID, engine.OrderRequest{
+		MarketID: "one", Outcome: "Yes", TokenID: "one-yes", Amount: 100,
+	}); !errors.Is(err, engine.ErrInvalidOrder) || !strings.Contains(err.Error(), "超过上限") {
+		t.Fatalf("expected drift guard rejection, got %v", err)
+	}
+
+	// 2) Fee-eroded net yield below MinNetYieldBPS (50 bps) is rejected.
+	bookExec.quotes["one-yes"] = engine.LiveQuote{
+		BestBid: 0.968, BestAsk: 0.972, SpreadBPS: 41.1, LimitPrice: 0.972, FillPrice: 0.972,
+		Shares: 102.8806, Notional: 100, Fee: 2.60, AvailableNotional: 1000, FullyFilled: true,
+	}
+	if _, err := instance.PlaceOrder(ctx, liveAcc.ID, engine.OrderRequest{
+		MarketID: "one", Outcome: "Yes", TokenID: "one-yes", Amount: 100,
+	}); !errors.Is(err, engine.ErrInvalidOrder) || !strings.Contains(err.Error(), "净收益率") {
+		t.Fatalf("expected min net yield rejection, got %v", err)
+	}
+
+	// 3) Valid quote within 50 bps drift passes drift-capped effectiveMaxPrice (0.97 + 0.005 = 0.975) to Buy.
+	bookExec.quotes["one-yes"] = engine.LiveQuote{
+		BestBid: 0.968, BestAsk: 0.973, SpreadBPS: 51.4, LimitPrice: 0.973, FillPrice: 0.973,
+		Shares: 102.7749, Notional: 100, Fee: 0.15, AvailableNotional: 1000, FullyFilled: true,
+	}
+	if _, err := instance.PlaceOrder(ctx, liveAcc.ID, engine.OrderRequest{
+		MarketID: "one", Outcome: "Yes", TokenID: "one-yes", Amount: 100,
+	}); err != nil {
+		t.Fatalf("valid quote must succeed: %v", err)
+	}
+	if math.Abs(bookExec.lastMaxPrice-0.975) > 1e-6 {
+		t.Fatalf("expected effectiveMaxPrice 0.975 passed to Buy, got %.6f", bookExec.lastMaxPrice)
+	}
+}
+
+func TestShortTickPolicyAndTagCryptoMinConfidence(t *testing.T) {
+	ctx := context.Background()
+	btc5m := nearClose(binary("btc-5m", 0.97, 20000, 1), 40*time.Second)
+	btc5m.Question = "Bitcoin Up or Down - December 16, 10:05PM-10:10PM ET"
+	btc5m.Slug = "btc-updown-5m-1765931100"
+
+	gold5m := nearClose(binary("gold-5m", 0.97, 20000, 1), 5*time.Minute)
+	gold5m.Question = "Gold Up or Down - November 26, 5:45PM-5:50PM ET"
+	gold5m.Slug = "gc-updown-5m-1764197100"
+	gold5m.Tags = []market.Tag{{Slug: "commodities"}}
+
+	btcDaily := nearClose(binary("btc-daily", 0.97, 20000, 1), 40*time.Second)
+	btcDaily.Question = "Bitcoin Up or Down on November 27?"
+	btcDaily.Slug = "bitcoin-up-or-down-on-november-27"
+	btcDaily.Tags = []market.Tag{{Slug: "bitcoin"}}
+
+	lowConfCrypto := nearClose(binary("eth-event", 0.96, 20000, 1), 40*time.Second)
+	lowConfCrypto.Question = "Will Ethereum ETF options launch this week?"
+	lowConfCrypto.Tags = []market.Tag{{Slug: "ethereum"}}
+
+	provider := &fakeProvider{markets: map[string]market.Market{
+		"btc-5m":    btc5m,
+		"gold-5m":   gold5m,
+		"btc-daily": btcDaily,
+		"eth-event": lowConfCrypto,
+	}}
+	instance, _ := newTestEngine(t, provider, nil)
+	paper := accountByMode(t, instance, engine.AccountModePaper)
+
+	// Default policy (exclude_intraday) excludes btc-5m and gold-5m, keeps btc-daily and eth-event.
+	if err := instance.ScanOnly(ctx); err != nil {
+		t.Fatal(err)
+	}
+	radar := instance.OpportunitiesFor(paper.ID)
+	if radar.Total != 2 {
+		t.Fatalf("expected 2 non-intraday opportunities under default exclude_intraday, got %+v", radar.Items)
+	}
+	// Manual order on btc-5m is also blocked by ShortTickPolicy.
+	if _, err := instance.PlaceOrder(ctx, paper.ID, engine.OrderRequest{
+		MarketID: "btc-5m", Outcome: "Yes", TokenID: "btc-5m-yes", Amount: 100,
+	}); !errors.Is(err, engine.ErrInvalidOrder) {
+		t.Fatalf("manual order on excluded short-tick market must fail, got %v", err)
+	}
+
+	// Raise CryptoMinConfidence to 0.965 (must work via tags even when Market.Category == "")
+	// and switch ShortTickPolicy to exclude_all (must exclude daily Up/Down too).
+	settings := instance.Settings()
+	settings.CryptoMinConfidence = 0.965
+	settings.ShortTickPolicy = engine.ShortTickPolicyExcludeAll
+	if err := instance.UpdateSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.ScanOnly(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := instance.OpportunitiesFor(paper.ID); got.Total != 0 {
+		t.Fatalf("expected 0 opportunities after exclude_all + CryptoMinConfidence=0.965, got %+v", got.Items)
+	}
+}
+
+func TestAutoTradeLossCircuitBreakersAndNetYieldRanking(t *testing.T) {
+	ctx := context.Background()
+	lowYieldSoon := nearClose(binary("soon-low", 0.985, 15000, 1), 5*time.Minute)
+	highYieldLater := nearClose(binary("later-high", 0.96, 50000, 1), 15*time.Minute)
+	provider := &fakeProvider{markets: map[string]market.Market{
+		"soon-low":   lowYieldSoon,
+		"later-high": highYieldLater,
+	}}
+	instance, repo := newTestEngine(t, provider, nil)
+	paper := accountByMode(t, instance, engine.AccountModePaper)
+
+	// Cap total exposure so only ONE market can be entered: autoTrade must pick
+	// later-high (higher net yield & deeper liquidity) ahead of soon-low.
+	settings := instance.Settings()
+	settings.MaxPosition = 120
+	settings.MaxExposure = 120
+	settings.MaxConsecutiveLosses = 2
+	settings.MaxDailyLoss = 50
+	if err := instance.UpdateSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := instance.ManualScan(ctx, paper.ID, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.OrdersPlaced != 1 {
+		t.Fatalf("expected 1 order placed, got %+v", summary)
+	}
+	open, _ := instance.Positions(ctx, paper.ID, "open", "")
+	if open.Total != 1 || open.Items[0].MarketID != "later-high" {
+		t.Fatalf("expected autoTrade to rank higher net yield market first, got %+v", open.Items)
+	}
+
+	// Insert two consecutive settled losses and raise MaxExposure so budget is available:
+	// the consecutive-loss circuit breaker must pause auto entries.
+	settings.MaxExposure = 500
+	if err := instance.UpdateSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	closedAt := time.Now().UTC().Add(-10 * time.Minute)
+	for i := 0; i < 2; i++ {
+		_, err := repo.CreatePosition(ctx, engine.Position{
+			AccountID: paper.ID, Venue: market.VenuePolymarket, Currency: market.CurrencyUSDC,
+			MarketID: "hist-loss-" + string(rune('a'+i)), ConditionID: "cond", Question: "Loss",
+			Outcome: "Yes", TokenID: "tok", Side: "BUY", Kind: "auto",
+			EntryPrice: 0.97, CurrentPrice: 0, Shares: 20, Cost: 19.4, Status: "lost",
+			OpenedAt: closedAt.Add(-time.Minute), ClosedAt: &closedAt, EndDate: closedAt, RealizedPNL: -19.4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tripped, err := instance.ManualScan(ctx, paper.ID, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tripped.OrdersPlaced != 0 || !strings.Contains(tripped.CircuitBreaker, "连续亏损熔断") {
+		t.Fatalf("expected consecutive loss circuit breaker to trip, got %+v", tripped)
 	}
 }

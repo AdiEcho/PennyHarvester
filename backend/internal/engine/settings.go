@@ -48,6 +48,9 @@ func normalizeSettingsInput(settings Settings) Settings {
 	if settings.SportsPolicy == "" {
 		settings.SportsPolicy = defaults.SportsPolicy
 	}
+	if settings.ShortTickPolicy == "" {
+		settings.ShortTickPolicy = defaults.ShortTickPolicy
+	}
 	if settings.StopLossRatio == 0 {
 		settings.StopLossRatio = defaults.StopLossRatio
 	}

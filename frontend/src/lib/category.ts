@@ -60,6 +60,12 @@ export const sportsPolicyOptions: { value: string; label: string }[] = [
   { value: 'allow', label: '保留体育市场并标记风险' },
 ]
 
+export const shortTickPolicyOptions: { value: string; label: string }[] = [
+  { value: 'exclude_intraday', label: '排除日内短周期（5m/15m/1h）涨跌盘（推荐）' },
+  { value: 'exclude_all', label: '排除全部涨跌（Up or Down）盘口' },
+  { value: 'allow', label: '保留短周期涨跌盘并标记高危风险' },
+]
+
 export function categoryCounts(items: Opportunity[]) {
   const counts: Record<CategoryFilter, number> = {
     all: items.length,

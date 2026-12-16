@@ -164,10 +164,11 @@ function RealYield({ state, venue, onQuote }: { state?: QuoteState; venue: Venue
     )
   }
   const stale = quoteIsStale(quote)
+  const blockedByGuard = quote.exceeds_max_price || quote.exceeds_max_drift || quote.exceeds_max_spread || quote.below_min_net_yield
   return (
     <div className="flex flex-col items-end gap-0.5 text-right">
-      <span className={cn('font-semibold tabular-nums', stale ? 'text-amber-700' : quote.net_yield > 0 ? 'text-emerald-700' : 'text-rose-700')}>{formatPercent(quote.net_yield, 2, true)}</span>
-      <span className="text-[11px] tabular-nums text-slate-500" title={`限价 ${formatPrice(quote.limit_price)} · 盘口可用 ${fmtMoney(quote.available_notional, venue)}`}>成交均价 {formatPrice(quote.fill_price)} · 费 {fmtMoney(quote.fee, venue)}</span>
+      <span className={cn('font-semibold tabular-nums', stale ? 'text-amber-700' : !blockedByGuard && quote.net_yield > 0 ? 'text-emerald-700' : 'text-rose-700')}>{formatPercent(quote.net_yield, 2, true)}</span>
+      <span className="text-[11px] tabular-nums text-slate-500" title={`限价 ${formatPrice(quote.limit_price)} · 买一 ${quote.best_bid ? formatPrice(quote.best_bid) : '—'} · 价差 ${quote.spread_bps != null ? `${formatNumber(quote.spread_bps, 0)} bps` : '—'} · 盘口可用 ${fmtMoney(quote.available_notional, venue)}`}>成交均价 {formatPrice(quote.fill_price)} · 费 {fmtMoney(quote.fee, venue)}{quote.spread_bps != null ? ` · 价差 ${formatNumber(quote.spread_bps, 0)}bps` : ''}</span>
       <span className="flex items-center gap-1 text-[11px] tabular-nums text-slate-400">
         {fmtMoney(quote.amount, venue)} · {quoteAge(quote.quoted_at)}{stale && ' · 已过期'}
         <button type="button" onClick={onQuote} disabled={state?.loading} className="rounded p-0.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50" title="重新读取实时盘口与手续费" aria-label="刷新盘口估算">
@@ -175,7 +176,10 @@ function RealYield({ state, venue, onQuote }: { state?: QuoteState; venue: Venue
         </button>
       </span>
       {stale && <span className="text-[11px] leading-4 text-amber-700" role="status">报价已超过 1 分钟，仅作历史参考；请刷新</span>}
-      {quote.exceeds_max_price && <span className="text-[11px] leading-4 text-rose-600">超出最高买入价，实盘会拒单</span>}
+      {quote.exceeds_max_price && <span className="text-[11px] leading-4 text-rose-600">超出最高买入价，下单会拒单</span>}
+      {quote.exceeds_max_drift && <span className="text-[11px] leading-4 text-rose-600">限价漂移超限，下单会拒单</span>}
+      {quote.exceeds_max_spread && <span className="text-[11px] leading-4 text-rose-600">买卖价差超限（空心盘口），下单会拒单</span>}
+      {quote.below_min_net_yield && <span className="text-[11px] leading-4 text-rose-600">净收益率低于门槛或为负，下单会拒单</span>}
       {!quote.fully_filled && <span className="text-[11px] leading-4 text-amber-600">深度不足，仅可成交 {fmtMoney(quote.available_notional, venue, { compact: true })}</span>}
       {state?.error && <span className="line-clamp-2 max-w-[210px] text-right text-[11px] leading-4 text-rose-600" title={state.error}>{state.error}</span>}
     </div>
@@ -200,6 +204,24 @@ function ProtocolBadge({ item }: { item: Opportunity }) {
   )
 }
 
+function ShortTickBadge({ item, className }: { item: Opportunity; className?: string }) {
+  if (item.short_tick) {
+    return (
+      <Badge variant="danger" className={className} title="日内短周期（5m/15m/1h）价格打印涨跌盘存在高频做市逆向选择与较高 taker 手续费，长期期望收益显著为负">
+        短周期 · 逆向选择高危
+      </Badge>
+    )
+  }
+  if (item.up_or_down) {
+    return (
+      <Badge variant="warning" className={className} title="价格涨跌（Up or Down）方向性盘口，请留意收盘前价格跳变风险">
+        涨跌盘
+      </Badge>
+    )
+  }
+  return null
+}
+
 function OpportunityCard({ item, held, onBuy, onQuote, quote, orderSize, isLive, liveReady, venueHint, language }: { item: Opportunity; held?: HeldPosition; onBuy: (item: Opportunity) => void; onQuote: () => void; quote?: QuoteState; orderSize: number; isLive: boolean; liveReady: boolean; venueHint: string; language: MarketLanguage }) {
   const venue = venueOf(item)
   const meta = venueMeta(venue)
@@ -207,7 +229,7 @@ function OpportunityCard({ item, held, onBuy, onQuote, quote, orderSize, isLive,
     <Card className="p-4">
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          <div className="mb-2 flex flex-wrap items-center gap-1.5"><VenueChip venue={venue} /><Badge variant="info">{marketOutcome(item, language)}</Badge><Badge variant="default">{categoryLabel(item.category)}</Badge><HeldBadge held={held} />{item.sports_game && <Badge variant="warning" title="体育赛事盘口可能包含加时、延长赛或点球决胜，临近结算时价格波动较大">赛事 · 加时风险</Badge>}<ProtocolBadge item={item} /><span className="text-[11px] text-slate-400">#{item.market_id.slice(0, 10)}</span></div>
+          <div className="mb-2 flex flex-wrap items-center gap-1.5"><VenueChip venue={venue} /><Badge variant="info">{marketOutcome(item, language)}</Badge><Badge variant="default">{categoryLabel(item.category)}</Badge><HeldBadge held={held} />{item.sports_game && <Badge variant="warning" title="体育赛事盘口可能包含加时、延长赛或点球决胜，临近结算时价格波动较大">赛事 · 加时风险</Badge>}<ShortTickBadge item={item} /><ProtocolBadge item={item} /><span className="text-[11px] text-slate-400">#{item.market_id.slice(0, 10)}</span></div>
           <h3 className="text-sm font-medium leading-6 text-slate-900">{marketQuestion(item, language)}</h3>
         </div>
         <MarketLink url={marketURL(item.url, language)} compact />
@@ -395,11 +417,13 @@ export function OpportunitiesView({ onOrderCreated }: { onOrderCreated: () => vo
         const summary = result.auto_trade
         const placed = summary?.orders_placed ?? 0
         const skipped = summary?.skipped_held ?? 0
+        const skippedBook = summary?.skipped_book ?? 0
         const details = [
           `本次返回 ${formatNumber(result.total, 0)} 个候选机会（${scopeLabel}）`,
           '已先执行止损保护（触发时会提交止损卖出）',
-          placed > 0 ? `已对 ${placed} 个未持仓盘口新增买入` : '没有符合条件的新盘口，本次未新增买入',
-          skipped > 0 ? `跳过 ${skipped} 个已有持仓记录的盘口买入` : '',
+          summary?.circuit_breaker ? summary.circuit_breaker : placed > 0 ? `已对 ${placed} 个未持仓盘口新增买入` : '没有符合条件的新盘口，本次未新增买入',
+          skipped > 0 ? `跳过 ${skipped} 个已有持仓记录的盘口` : '',
+          skippedBook > 0 ? `拦截 ${skippedBook} 个盘口深度/价差/净收益不达标机会` : '',
         ].filter(Boolean).join('；')
         toast({
           title: summary?.error ? '扫描完成，但自动交易出现错误' : placed > 0 ? '扫描完成并执行了自动交易' : '扫描完成，本次无新增买入',
@@ -548,7 +572,7 @@ export function OpportunitiesView({ onOrderCreated }: { onOrderCreated: () => vo
                     const quoteAmount = orderSizeFor(venue)
                     return (
                       <tr key={`${venue}:${item.market_id}:${item.token_id}`} className="group hover:bg-slate-50/70">
-                        <td className="max-w-[390px] px-5 py-4"><div className="flex items-start gap-3"><div className="mt-0.5 rounded-lg bg-slate-100 p-2 text-slate-400 group-hover:bg-surface group-hover:text-emerald-600"><Sparkles className="h-4 w-4" /></div><div className="min-w-0"><p className="line-clamp-2 font-medium leading-5 text-slate-800" title={marketQuestion(item, marketLanguage)}>{marketQuestion(item, marketLanguage)}</p><div className="mt-1.5 flex flex-wrap items-center gap-1.5"><VenueChip venue={venue} className="px-2 py-0.5 text-[11px]" /><Badge variant="info" className="px-2 py-0.5 text-[11px]">{marketOutcome(item, marketLanguage)}</Badge><Badge variant="default" className="px-2 py-0.5 text-[11px]">{categoryLabel(item.category)}</Badge><HeldBadge held={held} className="px-2 py-0.5 text-[11px]" />{item.sports_game && <Badge variant="warning" className="px-2 py-0.5 text-[11px]" title="体育赛事盘口可能包含加时、延长赛或点球决胜，临近结算时价格波动较大">赛事 · 加时风险</Badge>}<ProtocolBadge item={item} /><span className="text-[11px] text-slate-400">{item.slug || item.market_id.slice(0, 12)}</span></div></div></div></td>
+                        <td className="max-w-[390px] px-5 py-4"><div className="flex items-start gap-3"><div className="mt-0.5 rounded-lg bg-slate-100 p-2 text-slate-400 group-hover:bg-surface group-hover:text-emerald-600"><Sparkles className="h-4 w-4" /></div><div className="min-w-0"><p className="line-clamp-2 font-medium leading-5 text-slate-800" title={marketQuestion(item, marketLanguage)}>{marketQuestion(item, marketLanguage)}</p><div className="mt-1.5 flex flex-wrap items-center gap-1.5"><VenueChip venue={venue} className="px-2 py-0.5 text-[11px]" /><Badge variant="info" className="px-2 py-0.5 text-[11px]">{marketOutcome(item, marketLanguage)}</Badge><Badge variant="default" className="px-2 py-0.5 text-[11px]">{categoryLabel(item.category)}</Badge><HeldBadge held={held} className="px-2 py-0.5 text-[11px]" />{item.sports_game && <Badge variant="warning" className="px-2 py-0.5 text-[11px]" title="体育赛事盘口可能包含加时、延长赛或点球决胜，临近结算时价格波动较大">赛事 · 加时风险</Badge>}<ShortTickBadge item={item} className="px-2 py-0.5 text-[11px]" /><ProtocolBadge item={item} /><span className="text-[11px] text-slate-400">{item.slug || item.market_id.slice(0, 12)}</span></div></div></div></td>
                         <td className="px-4 py-4 text-right"><div className="font-semibold tabular-nums text-slate-800">{formatPrice(item.price)}</div>{item.price_change_24h != null && <p className={cn('mt-1 text-[11px] tabular-nums', Math.abs(item.price_change_24h) >= 0.05 ? 'text-amber-600' : 'text-slate-400')}>24h {formatPriceChange(item.price_change_24h)}</p>}<HeldPrice held={held} /></td>
                         <td className="px-4 py-4 text-right font-medium tabular-nums text-emerald-700">{formatPercent(item.gross_yield, 2, true)}</td>
                         <td className="px-4 py-4 text-right"><RealYield state={quotes[quoteKey(item, accountId, quoteAmount, settingsRevision)]} venue={venue} onQuote={() => fetchQuote(item, quoteAmount || undefined)} /></td>
@@ -622,11 +646,14 @@ export function OpportunitiesView({ onOrderCreated }: { onOrderCreated: () => vo
               </div>
               {selectedQuote ? <>
                 <div className="mt-1.5 flex items-baseline justify-between gap-3"><span className="text-sm font-semibold tabular-nums text-emerald-800">{formatPercent(selectedQuote.net_yield, 2, true)}</span><span className="text-[11px] tabular-nums text-emerald-800/80">估算净收益 {fmtMoney(selectedQuote.net_profit, selectedVenue)}（非最终收益）</span></div>
-                <p className="mt-1 text-[11px] leading-5 text-emerald-800/80">按 {fmtMoney(selectedQuote.amount, selectedVenue)} · 成交均价 {formatPrice(selectedQuote.fill_price)} · 限价 {formatPrice(selectedQuote.limit_price)} · 手续费 {fmtMoney(selectedQuote.fee, selectedVenue)} · 总成本 {fmtMoney(selectedQuote.total_cost, selectedVenue)}</p>
-                {selectedQuote.exceeds_max_price && <p className="mt-1 text-[11px] leading-5 text-rose-700">盘口成交价超过最高买入价 {formatPrice(selectedQuote.max_price)}，实盘会被拒单。</p>}
+                <p className="mt-1 text-[11px] leading-5 text-emerald-800/80">按 {fmtMoney(selectedQuote.amount, selectedVenue)} · 成交均价 {formatPrice(selectedQuote.fill_price)} · 限价 {formatPrice(selectedQuote.limit_price)}{selectedQuote.best_bid ? ` · 买一 ${formatPrice(selectedQuote.best_bid)}` : ''}{selectedQuote.spread_bps != null ? ` · 价差 ${formatNumber(selectedQuote.spread_bps, 0)} bps` : ''} · 手续费 {fmtMoney(selectedQuote.fee, selectedVenue)} · 总成本 {fmtMoney(selectedQuote.total_cost, selectedVenue)}</p>
+                {selectedQuote.exceeds_max_price && <p className="mt-1 text-[11px] leading-5 text-rose-700">盘口成交价超过最高买入价 {formatPrice(selectedQuote.max_price)}，下单会被拒单。</p>}
+                {selectedQuote.exceeds_max_drift && <p className="mt-1 text-[11px] leading-5 text-rose-700">盘口限价较参考价漂移超限，下单会被拒单。</p>}
+                {selectedQuote.exceeds_max_spread && <p className="mt-1 text-[11px] leading-5 text-rose-700">盘口买卖价差超过上限（空心盘口），下单会被拒单。</p>}
+                {selectedQuote.below_min_net_yield && <p className="mt-1 text-[11px] leading-5 text-rose-700">扣除滑点与手续费后净收益率低于门槛或为负，下单会被拒单。</p>}
                 {!selectedQuote.fully_filled && <p className="mt-1 text-[11px] leading-5 text-amber-700">盘口深度仅 {fmtMoney(selectedQuote.available_notional, selectedVenue)}，无法一次成交该金额。</p>}
                 {quoteTimeStale && <p className="mt-1 text-[11px] leading-5 text-amber-700" role="status">报价已超过 1 分钟，盘口可能变化；请重新获取。</p>}
-                {!isLive && <p className="mt-1 text-[11px] leading-5 text-emerald-800/60">模拟账户仍按参数设置中的滑点与费率记账，此处仅供对照实盘口径。</p>}
+                {!isLive && <p className="mt-1 text-[11px] leading-5 text-emerald-800/60">模拟账户同样按该场所真实订单簿深度与真实手续费撮合记账，并执行相同的漂移、价差与最低净收益守卫。</p>}
               </> : selectedQuoteState?.loading ? <p className="mt-1 text-[11px] leading-5 text-emerald-800/70">正在读取当前金额的盘口估算…</p>
                 : <p className="mt-1 text-[11px] leading-5 text-emerald-800/70">当前金额尚未获取报价；读取 {venueMeta(selectedVenue).label} 实时盘口与手续费后显示，不会提交订单。</p>}
               {selectedQuoteState?.error && <p className="mt-1 break-words text-[11px] leading-5 text-rose-700">报价失败：{selectedQuoteState.error}</p>}

@@ -400,6 +400,12 @@ func (e *Engine) scan(ctx context.Context, options ScanOptions) (ScanSummary, er
 					summary.OrdersPlaced += outcome.Placed
 					summary.SkippedHeld += outcome.SkippedHeld
 					summary.SkippedBook += outcome.SkippedBook
+					if outcome.CircuitBreaker != "" {
+						if summary.CircuitBreaker == "" {
+							summary.CircuitBreaker = outcome.CircuitBreaker
+						}
+						appendError(fmt.Sprintf("%s: %s", account.Name, outcome.CircuitBreaker))
+					}
 					if tradeErr != nil {
 						appendError(fmt.Sprintf("%s: %v", account.Name, tradeErr))
 					}

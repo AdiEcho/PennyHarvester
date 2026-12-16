@@ -159,6 +159,8 @@ export interface Opportunity {
   category: string
   sports_game: boolean
   overtime_risk: boolean
+  up_or_down?: boolean
+  short_tick?: boolean
   price_change_24h?: number | null
   /** 仅 Polymarket 有协议版本：v2 市场走 positionId + ExchangeV3，实盘暂不支持 */
   version?: string | null
@@ -172,6 +174,8 @@ export interface ScanAutoTrade {
   execute: boolean
   orders_placed: number
   skipped_held: number
+  skipped_book?: number
+  circuit_breaker?: string
   error?: string
 }
 
@@ -191,7 +195,9 @@ export interface OpportunityQuote {
   token_id: string
   condition_id: string
   amount: number
+  best_bid?: number
   best_ask: number
+  spread_bps?: number
   limit_price: number
   fill_price: number
   shares: number
@@ -206,6 +212,9 @@ export interface OpportunityQuote {
   available_notional: number
   fully_filled: boolean
   exceeds_max_price: boolean
+  exceeds_max_drift?: boolean
+  exceeds_max_spread?: boolean
+  below_min_net_yield?: boolean
   max_price: number
   quoted_at: string
 }
@@ -365,7 +374,17 @@ export interface Settings {
   stop_loss_ratio: number
   /** 下单前读取实时盘口；限价较参考价偏高超过此值则拒绝。0 = 不限漂移（仍检查绝对最高价）。 */
   max_price_drift_bps: number
-  /** 加密分类市场允许自动入场的最低参考价，独立于 min_price。0 = 不限。 */
+  /** 计入滑点与真实手续费后的最低净收益率门槛（bps）；即使为 0 也拒绝净收益 ≤ 0 的负期望订单。 */
+  min_net_yield_bps: number
+  /** 盘口买卖价差上限（bps）；超过此值的空心盘口拒绝开仓。0 = 不限制。 */
+  max_spread_bps: number
+  /** 短周期涨跌盘（Up or Down）策略：exclude_intraday / exclude_all / allow。 */
+  short_tick_policy: string
+  /** 连续亏损熔断阈值（笔）；0 = 关闭熔断。 */
+  max_consecutive_losses: number
+  /** 近 24 小时累计已实现净亏损熔断上限；0 = 关闭熔断。 */
+  max_daily_loss: number
+  /** 加密分类或短周期市场允许入场的最低参考价，独立于 min_price。0 = 不限。 */
   crypto_min_confidence: number
   /** 服务端管理，前端只读并原样回传。 */
   fee_model_version?: number

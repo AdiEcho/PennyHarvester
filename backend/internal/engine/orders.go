@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -204,10 +205,12 @@ type autoTradeOutcome struct {
 	// to the operator that enabling ProtocolV2 would unlock additional trades.
 	SkippedProtocol int
 	// SkippedBook counts opportunities skipped because the real-time CLOB
-	// orderbook had no available asks at the moment of evaluation. For paper
-	// accounts this requires a live executor to be registered for the venue;
-	// if none is available the check is bypassed and this counter stays zero.
+	// orderbook had no available asks or failed price/depth/spread/net-yield
+	// guards at the moment of evaluation.
 	SkippedBook int
+	// CircuitBreaker holds the reason automatic entries were paused when an
+	// account-level consecutive-loss or 24h-loss breaker tripped.
+	CircuitBreaker string
 }
 
 func (e *Engine) autoTrade(ctx context.Context, account Account, opportunities []Opportunity, settings Settings) (autoTradeOutcome, error) {
@@ -228,10 +231,47 @@ func (e *Engine) autoTrade(ctx context.Context, account Account, opportunities [
 		}
 		scoped = append(scoped, opportunity)
 	}
+	rankAutoTradeOpportunities(scoped, settings)
 	if account.Mode == AccountModeLive {
 		return e.autoLiveTrade(ctx, account, scoped, settings)
 	}
 	return e.autoPaperTrade(ctx, account, scoped, settings)
+}
+
+// expectedOpportunityNetYield estimates fee- and slippage-adjusted net return
+// per unit of total cost so automatic trading deploys limited capital into the
+// highest-EV, deepest books first instead of strictly earliest expiry.
+func expectedOpportunityNetYield(opportunity Opportunity, settings Settings) float64 {
+	effective := settings.For(opportunity.EffectiveVenue())
+	amount := effective.OrderSize
+	if amount <= 0 {
+		amount = 100
+	}
+	price := opportunity.Price * (1 + settings.SlippageBPS/10000)
+	if price <= 0 || price >= 1 {
+		return -1
+	}
+	shares := amount / price
+	fee := paperFee(opportunity, settings, shares, price)
+	cost := amount + fee
+	if cost <= 0 {
+		return -1
+	}
+	return (shares - cost) / cost
+}
+
+func rankAutoTradeOpportunities(opportunities []Opportunity, settings Settings) {
+	sort.SliceStable(opportunities, func(i, j int) bool {
+		yi := expectedOpportunityNetYield(opportunities[i], settings)
+		yj := expectedOpportunityNetYield(opportunities[j], settings)
+		if math.Abs(yi-yj) > 1e-6 {
+			return yi > yj
+		}
+		if math.Abs(opportunities[i].Liquidity-opportunities[j].Liquidity) > 1e-6 {
+			return opportunities[i].Liquidity > opportunities[j].Liquidity
+		}
+		return opportunities[i].EndDate.Before(opportunities[j].EndDate)
+	})
 }
 
 // paperFee is the simulated taker fee for one venue. The venue's own reported
@@ -253,9 +293,10 @@ func paperFee(opportunity Opportunity, settings Settings, shares, price float64)
 // them. Sports markets use a shorter minutes window because overtime and
 // late-game swings can still change the result.
 func autoEntryWindow(opportunity Opportunity, settings Settings) time.Duration {
-	// Crypto wins over the generic window: a market classified as Crypto is
-	// never a sports game in this taxonomy, so the two branches cannot conflict.
-	if opportunity.Category == string(market.CategoryCrypto) {
+	// Crypto and any intraday short-tick candle market use the seconds clock:
+	// a 20-minute generic window on a 5-minute Gold Up/Down market would enter
+	// before the window even opens.
+	if opportunity.Category == string(market.CategoryCrypto) || opportunity.ShortTick {
 		return time.Duration(settings.CryptoEntryWindowSeconds) * time.Second
 	}
 	minutes := settings.EntryWindowMinutes
@@ -319,11 +360,18 @@ func (e *Engine) autoPaperTrade(ctx context.Context, account Account, opportunit
 	baseline := account.BaselineEquity
 	cash := baseline + realized - totalExposure
 	now := time.Now().UTC()
-	// paperExec is the read-only CLOB surface used for orderbook availability
-	// checks. It may be nil when no executor is registered for this venue
-	// (e.g. the user has not configured credentials yet), in which case the
-	// check is skipped and paper trading behaves as before.
+	if reason := checkAutoTradeCircuitBreaker(summaries, settings, now); reason != "" {
+		outcome.CircuitBreaker = reason
+		return outcome, nil
+	}
+	// paperExec is the read-only CLOB surface used for orderbook-backed paper
+	// fills. When registered (production Polymarket and Predict.fun), paper
+	// entries walk the real CLOB ask book, pay the real market FeeSchedule, and
+	// enforce the exact same depth/drift/spread/net-yield gates as live trading.
+	// When nil (synthetic unit tests without an executor), paper falls back to
+	// SlippageBPS + paperFee while still enforcing positive net yield.
 	paperExec := e.venues.Executor(account.EffectiveVenue())
+	_, hasTwoSidedBook := paperExec.(venue.SellQuoter)
 	for _, opportunity := range opportunities {
 		key := marketKey(opportunity.EffectiveVenue(), opportunity.MarketID)
 		if orderedMarkets[key] {
@@ -335,26 +383,35 @@ func (e *Engine) autoPaperTrade(ctx context.Context, account Account, opportunit
 		if !withinAutoEntryWindow(opportunity, settings, now) {
 			continue
 		}
-		// P1: check real-time CLOB availability before simulating a paper fill.
-		// This prevents the simulated account from entering markets that live
-		// trading would reject outright due to an empty orderbook.
+		amount := effective.OrderSize
+		var preQuoted *LiveQuote
+		var cost float64
 		if paperExec != nil {
 			quoteCtx, cancelQuote := context.WithTimeout(ctx, livePriceQuoteTimeout)
-			_, quoteErr := paperExec.Quote(quoteCtx, opportunity.TokenID, opportunity.ConditionID, effective.OrderSize)
+			paperQuote, quoteErr := paperExec.Quote(quoteCtx, opportunity.TokenID, opportunity.ConditionID, amount)
 			cancelQuote()
 			if quoteErr != nil {
 				outcome.SkippedBook++
 				continue
 			}
+			if _, rejectReason := validateBuyQuote(paperQuote, opportunity, settings, hasTwoSidedBook); rejectReason != "" {
+				outcome.SkippedBook++
+				continue
+			}
+			cost = paperQuote.Notional + paperQuote.Fee
+			preQuoted = &paperQuote
+		} else {
+			fillPrice := opportunity.Price * (1 + settings.SlippageBPS/10000)
+			if fillPrice <= 0 || fillPrice > settings.MaxPrice || fillPrice >= 1 {
+				continue
+			}
+			shares := amount / fillPrice
+			fee := paperFee(opportunity, settings, shares, fillPrice)
+			cost = amount + fee
+			if validateSyntheticBuy(shares, cost, settings) != "" {
+				continue
+			}
 		}
-		fillPrice := opportunity.Price * (1 + settings.SlippageBPS/10000)
-		if fillPrice <= 0 || fillPrice > settings.MaxPrice || fillPrice >= 1 {
-			continue
-		}
-		amount := effective.OrderSize
-		shares := amount / fillPrice
-		fee := paperFee(opportunity, settings, shares, fillPrice)
-		cost := amount + fee
 		if totalExposure+cost > effective.MaxExposure+1e-9 {
 			break
 		}
@@ -372,7 +429,7 @@ func (e *Engine) autoPaperTrade(ctx context.Context, account Account, opportunit
 			eventExposure[event]+cost > settings.MaxEventExposure+1e-9 {
 			continue
 		}
-		position, err := e.executePaperBuy(ctx, account, opportunity, "auto", amount, settings)
+		position, err := e.executePaperBuyWithQuote(ctx, account, opportunity, "auto", amount, settings, preQuoted)
 		if err != nil {
 			// A risk rejection is already logged as an order; it must not stop
 			// the engine from evaluating the remaining candidates this round.
@@ -444,6 +501,10 @@ func (e *Engine) autoLiveTrade(ctx context.Context, account Account, opportuniti
 	}
 	cash := math.Min(strategyCash, snapshot.Amount)
 	now := time.Now().UTC()
+	if reason := checkAutoTradeCircuitBreaker(summaries, settings, now); reason != "" {
+		outcome.CircuitBreaker = reason
+		return outcome, nil
+	}
 	for _, opportunity := range opportunities {
 		key := marketKey(opportunity.EffectiveVenue(), opportunity.MarketID)
 		// The set is keyed by venue+market: all positions, including settled
@@ -530,6 +591,10 @@ func (e *Engine) autoLiveTrade(ctx context.Context, account Account, opportuniti
 // interval bounds how quickly a breach is noticed, and a gap can fill far below
 // the trigger. Only accounts with automatic trading enabled are allowed to sell
 // without an explicit click.
+// minStopLossExitPrice refuses panic-selling into sub-2-cent dust bids where
+// liquidation recovers almost nothing while forfeiting resolution payouts.
+const minStopLossExitPrice = 0.02
+
 func (e *Engine) runStopLoss(ctx context.Context, account Account, settings Settings, staleMarkets map[string]bool, markets map[string]market.Market) error {
 	if !settings.StopLossEnabled {
 		return nil
@@ -538,16 +603,29 @@ func (e *Engine) runStopLoss(ctx context.Context, account Account, settings Sett
 	if err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	var errs []string
 	for _, position := range positions {
 		if position.Shares <= 0 || position.EntryPrice <= 0 || position.CurrentPrice <= 0 {
 			continue
 		}
-		if staleMarkets[marketKey(position.EffectiveVenue(), position.MarketID)] {
+		key := marketKey(position.EffectiveVenue(), position.MarketID)
+		if staleMarkets[key] {
 			// A stale mark may be hours old. Exiting on it can turn a healthy
 			// position into a loss, so wait for a fresh scan instead.
 			errs = append(errs, fmt.Sprintf("持仓 %d: 行情陈旧，暂停止损判断", position.ID))
 			continue
+		}
+		// Never panic-sell after the market's scheduled close or once trading
+		// has halted: post-close books drain of bids before oracle settlement,
+		// which previously caused winning positions to stop out at dust prices.
+		if !position.EndDate.IsZero() && !position.EndDate.After(now) {
+			continue
+		}
+		if item, ok := markets[key]; ok {
+			if !item.Active || item.Closed || !item.TradeReady() || (!item.EndDate.IsZero() && !item.EndDate.After(now)) {
+				continue
+			}
 		}
 		// A sell is a limit order the venue floors by shares, so a position
 		// bought for a few dollars cannot be exited at all. Say so instead of
@@ -556,11 +634,36 @@ func (e *Engine) runStopLoss(ctx context.Context, account Account, settings Sett
 		if position.CurrentPrice > trigger+1e-9 {
 			continue
 		}
+		if position.CurrentPrice < minStopLossExitPrice {
+			continue
+		}
 		if caps, ok := e.capabilities(position.EffectiveVenue()); ok && caps.MinSellShares > 0 &&
 			position.Shares+1e-9 < caps.MinSellShares {
 			errs = append(errs, fmt.Sprintf("持仓 %d: %.4f 份低于 %s 卖单最小 %.0f 份，无法自动止损，只能持有到结算",
 				position.ID, position.Shares, caps.Label, caps.MinSellShares))
 			continue
+		}
+		var preQuotedSell *venue.SellQuote
+		if exec := e.venues.Executor(position.EffectiveVenue()); exec != nil {
+			if quoter, ok := exec.(venue.SellQuoter); ok {
+				quoteCtx, cancelQuote := context.WithTimeout(ctx, livePriceQuoteTimeout)
+				sellQuote, quoteErr := quoter.QuoteSell(quoteCtx, position.TokenID, position.ConditionID, position.Shares)
+				cancelQuote()
+				if quoteErr != nil {
+					errs = append(errs, fmt.Sprintf("持仓 %d: 无法读取实时买盘深度，暂缓止损: %v", position.ID, quoteErr))
+					continue
+				}
+				// Anti-whipsaw: if the live ask side is still healthy above the
+				// stop trigger, a low midpoint/last-trade print is a wide-spread
+				// vacuum rather than a genuine market collapse.
+				if sellQuote.BestAsk > trigger+1e-9 {
+					continue
+				}
+				if sellQuote.FillPrice < minStopLossExitPrice {
+					continue
+				}
+				preQuotedSell = &sellQuote
+			}
 		}
 		reason := fmt.Sprintf("触发止损：参考价 %.4f ≤ 入场价 %.4f × %.0f%%（止损线 %.4f）",
 			position.CurrentPrice, position.EntryPrice, settings.StopLossRatio*100, trigger)
@@ -572,10 +675,10 @@ func (e *Engine) runStopLoss(ctx context.Context, account Account, settings Sett
 			// longer sit on the radar. The radar only holds rows that pass the
 			// strategy filters; a position can fall out of it while still open.
 			rate := 0.0
-			if item, ok := markets[marketKey(position.EffectiveVenue(), position.MarketID)]; ok {
+			if item, ok := markets[key]; ok {
 				rate = item.FeeRateBPS
 			}
-			_, sellErr = e.executePaperSell(ctx, account, position, reason, settings, rate)
+			_, sellErr = e.executePaperSellWithQuote(ctx, account, position, reason, settings, rate, preQuotedSell)
 		}
 		if sellErr != nil {
 			errs = append(errs, fmt.Sprintf("持仓 %d: %v", position.ID, sellErr))
@@ -651,26 +754,53 @@ func (e *Engine) reportedFeeRate(v market.Venue, tokenID string) float64 {
 const stopLossSlippageMultiplier = 2.0
 
 func (e *Engine) executePaperSell(ctx context.Context, account Account, position Position, reason string, settings Settings, scanRate float64) (Position, error) {
-	fillPrice := position.CurrentPrice * (1 - stopLossSlippageMultiplier*settings.SlippageBPS/10000)
-	if fillPrice <= 0 || fillPrice >= 1 {
-		return Position{}, e.rejectSellOrder(ctx, account.ID, position, "模拟止损卖出价无效")
+	return e.executePaperSellWithQuote(ctx, account, position, reason, settings, scanRate, nil)
+}
+
+func (e *Engine) executePaperSellWithQuote(ctx context.Context, account Account, position Position, reason string, settings Settings, scanRate float64, preQuoted *venue.SellQuote) (Position, error) {
+	var (
+		fill       LiveFill
+		reasonNote string
+	)
+	if preQuoted != nil {
+		if !preQuoted.FullyFilled {
+			return Position{}, e.rejectSellOrder(ctx, account.ID, position,
+				fmt.Sprintf("模拟止损买盘深度不足（FOK 需 %.4f 份，盘口仅可承接 %.4f 份）", position.Shares, preQuoted.AvailableShares))
+		}
+		if preQuoted.FillPrice <= 0 || preQuoted.FillPrice >= 1 || preQuoted.NetProceeds <= 0 {
+			return Position{}, e.rejectSellOrder(ctx, account.ID, position, "模拟止损真实买盘成交价无效")
+		}
+		fill = LiveFill{
+			Shares: preQuoted.Shares,
+			Cost:   preQuoted.NetProceeds,
+			Price:  preQuoted.FillPrice,
+			Fee:    preQuoted.Fee,
+			Status: "filled",
+		}
+		reasonNote = "；真实买盘簿模拟成交；未发送任何真实订单"
+	} else {
+		fillPrice := position.CurrentPrice * (1 - stopLossSlippageMultiplier*settings.SlippageBPS/10000)
+		if fillPrice <= 0 || fillPrice >= 1 {
+			return Position{}, e.rejectSellOrder(ctx, account.ID, position, "模拟止损卖出价无效")
+		}
+		effective := settings.For(position.EffectiveVenue())
+		// Charge the rate the entry was priced with: the venue's reported rate while
+		// the market is still on the radar, otherwise the settings default. Charging
+		// the default on the way out would price a Predict.fun exit ~13x cheaper than
+		// its entry and inflate every simulated stop-loss.
+		rate := scanRate
+		if rate <= 0 {
+			rate = e.reportedFeeRate(position.EffectiveVenue(), position.TokenID)
+		}
+		if rate <= 0 {
+			rate = effective.FeeBPS
+		}
+		fee := venue.FeeModelFor(position.EffectiveVenue(), rate)(position.Shares, fillPrice)
+		gross := fillPrice * position.Shares
+		fill = LiveFill{Shares: position.Shares, Cost: gross - fee, Price: fillPrice, Fee: fee, Status: "filled"}
+		reasonNote = "；模拟成交；未发送任何真实订单"
 	}
-	effective := settings.For(position.EffectiveVenue())
-	// Charge the rate the entry was priced with: the venue's reported rate while
-	// the market is still on the radar, otherwise the settings default. Charging
-	// the default on the way out would price a Predict.fun exit ~13x cheaper than
-	// its entry and inflate every simulated stop-loss.
-	rate := scanRate
-	if rate <= 0 {
-		rate = e.reportedFeeRate(position.EffectiveVenue(), position.TokenID)
-	}
-	if rate <= 0 {
-		rate = effective.FeeBPS
-	}
-	fee := venue.FeeModelFor(position.EffectiveVenue(), rate)(position.Shares, fillPrice)
-	gross := fillPrice * position.Shares
-	fill := LiveFill{Shares: position.Shares, Cost: gross - fee, Price: fillPrice, Fee: fee, Status: "filled"}
-	updated, order, err := applySellFill(position, fill, "stop", reason+"；模拟成交；未发送任何真实订单", time.Now().UTC())
+	updated, order, err := applySellFill(position, fill, "stop", reason+reasonNote, time.Now().UTC())
 	if err != nil {
 		return Position{}, err
 	}
@@ -844,7 +974,19 @@ func (e *Engine) PlaceOrder(ctx context.Context, accountID int64, request OrderR
 	if opportunity.EffectiveVenue() != v {
 		return Position{}, fmt.Errorf("%w", ErrVenueMismatch)
 	}
-	if err := enforceSportsPolicy(e.classifyMarket(ctx, item), settings.SportsPolicy); err != nil {
+	classification := e.classifyMarket(ctx, item)
+	opportunity.Category = string(classification.Category)
+	opportunity.SportsGame = classification.SportsGame
+	opportunity.OvertimeRisk = classification.OvertimeRisk
+	opportunity.UpOrDown = classification.UpOrDown
+	opportunity.ShortTick = classification.ShortTick
+	if err := enforceSportsPolicy(classification, settings.SportsPolicy); err != nil {
+		return Position{}, err
+	}
+	if err := enforceShortTickPolicy(classification, settings.ShortTickPolicy); err != nil {
+		return Position{}, err
+	}
+	if err := enforceCryptoConfidence(classification, opportunity.Price, settings.CryptoMinConfidence); err != nil {
 		return Position{}, err
 	}
 	if account.Mode == AccountModeLive {
@@ -860,17 +1002,57 @@ func (e *Engine) PlaceOrder(ctx context.Context, accountID int64, request OrderR
 }
 
 func (e *Engine) executePaperBuy(ctx context.Context, account Account, opportunity Opportunity, kind string, amount float64, settings Settings) (Position, error) {
+	return e.executePaperBuyWithQuote(ctx, account, opportunity, kind, amount, settings, nil)
+}
+
+func (e *Engine) executePaperBuyWithQuote(ctx context.Context, account Account, opportunity Opportunity, kind string, amount float64, settings Settings, preQuoted *LiveQuote) (Position, error) {
 	effective := settings.For(opportunity.EffectiveVenue())
 	if !effective.Enabled {
 		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, opportunity.EffectiveVenue().Label()+" 当前已在参数设置中禁用", "")
 	}
-	fillPrice := opportunity.Price * (1 + settings.SlippageBPS/10000)
-	if fillPrice <= 0 || fillPrice > settings.MaxPrice || fillPrice >= 1 {
-		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "计入滑点后超过最高买入价", "")
+	var (
+		fillPrice  float64
+		shares     float64
+		fee        float64
+		cost       float64
+		fillReason string
+	)
+	if paperExec := e.venues.Executor(opportunity.EffectiveVenue()); paperExec != nil {
+		var quote LiveQuote
+		if preQuoted != nil {
+			quote = *preQuoted
+		} else {
+			quoteCtx, cancelQuote := context.WithTimeout(ctx, livePriceQuoteTimeout)
+			fetched, quoteErr := paperExec.Quote(quoteCtx, opportunity.TokenID, opportunity.ConditionID, amount)
+			cancelQuote()
+			if quoteErr != nil {
+				_ = e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "无法获取实时盘口报价："+quoteErr.Error(), "")
+				return Position{}, fmt.Errorf("%w: 无法获取实时盘口报价: %v", ErrUpstream, quoteErr)
+			}
+			quote = fetched
+		}
+		_, hasTwoSidedBook := paperExec.(venue.SellQuoter)
+		if _, rejectReason := validateBuyQuote(quote, opportunity, settings, hasTwoSidedBook); rejectReason != "" {
+			return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, rejectReason, "")
+		}
+		fillPrice = quote.FillPrice
+		shares = quote.Shares
+		fee = quote.Fee
+		cost = quote.Notional + quote.Fee
+		fillReason = "真实订单簿模拟成交；未发送任何真实订单"
+	} else {
+		fillPrice = opportunity.Price * (1 + settings.SlippageBPS/10000)
+		if fillPrice <= 0 || fillPrice > settings.MaxPrice || fillPrice >= 1 {
+			return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "计入滑点后超过最高买入价", "")
+		}
+		shares = amount / fillPrice
+		fee = paperFee(opportunity, settings, shares, fillPrice)
+		cost = amount + fee
+		if rejectReason := validateSyntheticBuy(shares, cost, settings); rejectReason != "" {
+			return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, rejectReason, "")
+		}
+		fillReason = "模拟成交；未发送任何真实订单"
 	}
-	shares := amount / fillPrice
-	fee := paperFee(opportunity, settings, shares, fillPrice)
-	cost := amount + fee
 	unresolved, err := e.repo.ListUnresolvedOrders(ctx, account.ID)
 	if err != nil {
 		// A ledger read failure must never look like zero pending risk.
@@ -940,7 +1122,7 @@ func (e *Engine) executePaperBuy(ctx context.Context, account Account, opportuni
 		MarketID: position.MarketID, EventID: position.EventID, Question: position.Question,
 		Outcome: position.Outcome, TokenID: position.TokenID, Kind: kind, Type: "buy",
 		Amount: cost, Price: fillPrice, Shares: shares, Fee: fee, Status: "filled",
-		Reason: "模拟成交；未发送任何真实订单", CreatedAt: now,
+		Reason: fillReason, CreatedAt: now,
 	})
 	if err != nil {
 		return Position{}, err
@@ -1079,8 +1261,9 @@ func (e *Engine) executeLiveBuy(ctx context.Context, account Account, opportunit
 		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "超过单事件敞口上限（含预估手续费）", "")
 	}
 
-	// O1: real-time CLOB quote guard. Read the live ask side before signing so
-	// a price that moved since the last scan cannot slip through.
+	// O1/O2: real-time CLOB quote, depth, drift, spread, and fee-inclusive
+	// net-yield guard. Read the live book before signing and cap the submitted
+	// order's maxPrice to the drift-bounded effectiveMaxPrice.
 	liveQuoteCtx, cancelLiveQuote := context.WithTimeout(ctx, livePriceQuoteTimeout)
 	liveQuote, liveQuoteErr := exec.Quote(liveQuoteCtx, opportunity.TokenID, opportunity.ConditionID, amount)
 	cancelLiveQuote()
@@ -1088,17 +1271,25 @@ func (e *Engine) executeLiveBuy(ctx context.Context, account Account, opportunit
 		_ = e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "无法获取实时盘口报价："+liveQuoteErr.Error(), "")
 		return Position{}, fmt.Errorf("%w: 无法获取实时盘口报价: %v", ErrUpstream, liveQuoteErr)
 	}
-	if liveQuote.LimitPrice > settings.MaxPrice+1e-9 {
-		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount,
-			fmt.Sprintf("实时限价 %.4f 超过最高价 %.4f，拒绝下单", liveQuote.LimitPrice, settings.MaxPrice), "")
+	_, hasTwoSidedBook := exec.(venue.SellQuoter)
+	effectiveMaxPrice, quoteRejectReason := validateBuyQuote(liveQuote, opportunity, settings, hasTwoSidedBook)
+	if quoteRejectReason != "" {
+		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, quoteRejectReason, "")
 	}
-	// O2: reject when the live price has fallen well below the scan-time
-	// reference. A large downward move means conditions have changed since
-	// the scan and the opportunity no longer meets the entry criteria.
-	if liveQuote.LimitPrice < settings.MinPrice-1e-9 {
-		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount,
-			fmt.Sprintf("实时限价 %.4f 低于最低买入价 %.4f，价格已大幅下移，拒绝下单",
-				liveQuote.LimitPrice, settings.MinPrice), "")
+	quoteTotalCost := liveQuote.Notional + liveQuote.Fee
+	switch {
+	case quoteTotalCost > cash+1e-9:
+		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "实盘策略资金不足（含实时手续费）", "")
+	case hasAllowance && quoteTotalCost > allowance+1e-9:
+		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "实盘授权额度不足，请先在 "+v.Label()+" 完成授权", "")
+	case !hasAllowance && snapshot.Allowance > 0 && quoteTotalCost > snapshot.Allowance+1e-9:
+		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "实盘授权额度不足，请先在 "+v.Label()+" 完成授权", "")
+	case totalExposure+quoteTotalCost > effective.MaxExposure+1e-9:
+		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "超过总敞口上限（含实时手续费）", "")
+	case marketExposure+quoteTotalCost > effective.MaxPosition+1e-9:
+		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "超过单市场敞口上限（含实时手续费）", "")
+	case event != "" && settings.MaxEventExposure > 0 && eventExposure+quoteTotalCost > settings.MaxEventExposure+1e-9:
+		return Position{}, e.rejectOrder(ctx, account.ID, opportunity, kind, amount, "超过单事件敞口上限（含实时手续费）", "")
 	}
 	// O3: record scan-to-order latency for diagnostics.
 	pendingReason := "实盘订单已签名，等待成交回报"
@@ -1110,7 +1301,7 @@ func (e *Engine) executeLiveBuy(ctx context.Context, account Account, opportunit
 	fill, err := placeLiveBuy(ctx, exec, venue.ProtocolOrder{
 		TokenID: opportunity.TokenID, ConditionID: opportunity.ConditionID,
 		Version: opportunity.Version, NegRisk: opportunity.NegRisk,
-	}, amount, settings.MaxPrice, func(orderID string) error {
+	}, amount, effectiveMaxPrice, func(orderID string) error {
 		created, createErr := e.repo.CreateOrder(ctx, Order{
 			AccountID: account.ID, Venue: v, Currency: opportunity.EffectiveCurrency(),
 			MarketID: opportunity.MarketID, EventID: opportunity.EventID, Question: opportunity.Question,

@@ -2,9 +2,9 @@ import type { Venue } from '@/types'
 import type { Currency } from '@/lib/venue'
 import { VENUES, venueMeta } from '@/lib/venue'
 import { type Draft, type FieldErrors, type SharedDraft, type VenueNumericKey, numericKeys, numberOrZero, toShared, venueNumericKeys } from '@/lib/settings-draft'
-import { defaultCategoryOptions, sportsPolicyOptions } from '@/lib/category'
+import { defaultCategoryOptions, shortTickPolicyOptions, sportsPolicyOptions } from '@/lib/category'
 
-export { defaultCategoryOptions, sportsPolicyOptions }
+export { defaultCategoryOptions, shortTickPolicyOptions, sportsPolicyOptions }
 
 /** One venue whose effective order size could not produce a sellable position. */
 export interface StopLossFloorViolation {
@@ -41,12 +41,17 @@ export function validateShared(shared: SharedDraft): FieldErrors {
   if (settings.fee_bps < 0 || settings.fee_bps > 1000) errors.fee_bps = '费用范围为 0–1000 bps。'
   if (!defaultCategoryOptions.some((option) => option.value === settings.default_category)) errors.default_category = '请选择有效的默认分类。'
   if (!sportsPolicyOptions.some((option) => option.value === settings.sports_policy)) errors.sports_policy = '请选择有效的体育市场策略。'
+  if (!shortTickPolicyOptions.some((option) => option.value === settings.short_tick_policy)) errors.short_tick_policy = '请选择有效的短周期涨跌盘策略。'
   if (settings.max_price_change_24h < 0 || settings.max_price_change_24h > 1) errors.max_price_change_24h = '请输入 0–1 之间的数值（0 表示不限制）。'
   if (!Number.isInteger(settings.entry_window_minutes) || settings.entry_window_minutes < 0 || settings.entry_window_minutes > 1440) errors.entry_window_minutes = '请输入 0–1440 之间的整数分钟数。'
   if (!Number.isInteger(settings.sports_entry_window_minutes) || settings.sports_entry_window_minutes < 0 || settings.sports_entry_window_minutes > 1440) errors.sports_entry_window_minutes = '请输入 0–1440 之间的整数分钟数。'
   if (!Number.isInteger(settings.crypto_entry_window_seconds) || settings.crypto_entry_window_seconds < 0 || settings.crypto_entry_window_seconds > 86400) errors.crypto_entry_window_seconds = '请输入 0–86400 之间的整数秒数。'
   if (settings.stop_loss_ratio <= 0 || settings.stop_loss_ratio >= 1) errors.stop_loss_ratio = '请输入 0–1 之间的小数，例如 0.70。'
   if (settings.max_price_drift_bps < 0 || settings.max_price_drift_bps > 1000) errors.max_price_drift_bps = '请输入 0–1000 之间的数值。'
+  if (settings.min_net_yield_bps < 0 || settings.min_net_yield_bps > 5000) errors.min_net_yield_bps = '最低净收益率门槛范围为 0–5000 bps。'
+  if (settings.max_spread_bps < 0 || settings.max_spread_bps > 5000) errors.max_spread_bps = '盘口买卖价差上限范围为 0–5000 bps。'
+  if (!Number.isInteger(settings.max_consecutive_losses) || settings.max_consecutive_losses < 0 || settings.max_consecutive_losses > 100) errors.max_consecutive_losses = '请输入 0–100 之间的整数（0 表示不开启）。'
+  if (settings.max_daily_loss < 0) errors.max_daily_loss = '24 小时亏损熔断上限不能小于 0（0 表示不开启）。'
   if (settings.crypto_min_confidence < 0 || settings.crypto_min_confidence > 1) errors.crypto_min_confidence = '请输入 0–1 之间的数值（0 表示不限制）。'
   return errors
 }
